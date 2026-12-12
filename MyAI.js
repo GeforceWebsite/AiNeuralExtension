@@ -12,6 +12,10 @@
                 color3: "#194477",
 
                 blocks: [
+                    // ------------------------------------------
+                    // ORIGINAL NEURAL NETWORK BLOCKS
+                    // ------------------------------------------
+
                     {
                         opcode: "calculateNeuron",
                         blockType: Scratch.BlockType.REPORTER,
@@ -138,16 +142,99 @@
                             EPOCHS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 },
                             RATE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01 }
                         }
+                    },
+
+                    // ------------------------------------------
+                    // NEW TEXT PROCESSING BLOCKS
+                    // ------------------------------------------
+
+                    {
+                        opcode: "tokenizeText",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "tokenize text [TEXT]",
+                        arguments: {
+                            TEXT: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: "Hello, how are you?"
+                            }
+                        }
+                    },
+                    {
+                        opcode: "createVocabulary",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "create vocabulary from text [TEXT]",
+                        arguments: {
+                            TEXT: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: "Hello, how are you?"
+                            }
+                        }
+                    },
+                    {
+                        opcode: "addToVocabulary",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "add text [TEXT] to vocabulary [VOCAB]",
+                        arguments: {
+                            TEXT: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: "I am learning."
+                            },
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            }
+                        }
+                    },
+                    {
+                        opcode: "encodeText",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "encode text [TEXT] with vocabulary [VOCAB]",
+                        arguments: {
+                            TEXT: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: "Hello, how are you?"
+                            },
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello",",","how","are","you","?"]}'
+                            }
+                        }
+                    },
+                    {
+                        opcode: "decodeTokens",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "decode tokens [TOKENS] with vocabulary [VOCAB]",
+                        arguments: {
+                            TOKENS: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: "[2,4,5,6,7,8,9,3]"
+                            },
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello",",","how","are","you","?"]}'
+                            }
+                        }
+                    },
+                    {
+                        opcode: "vocabularySize",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "vocabulary size [VOCAB]",
+                        arguments: {
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            }
+                        }
                     }
                 ]
             };
         }
 
-        // --------------------------------------------------
-        // JSON AND VALIDATION HELPERS
-        // --------------------------------------------------
+        // ==================================================
+        // GENERAL HELPERS
+        // ==================================================
 
-        // Converts JSON text into JavaScript data.
+        // Parses JSON text and gives a readable error if invalid.
         parseJSON(value, name) {
             try {
                 return JSON.parse(value);
@@ -156,7 +243,7 @@
             }
         }
 
-        // Makes sure an array contains finite numbers.
+        // Checks that an array contains finite numbers.
         numberArray(value, name) {
             if (!Array.isArray(value) || value.length === 0) {
                 throw new Error(name + " must be a non-empty number array.");
@@ -171,7 +258,79 @@
             return value;
         }
 
-        // Checks every layer and its dimensions.
+        // Makes a copy of the network so the original is not changed.
+        copyLayers(layers) {
+            return JSON.parse(JSON.stringify(layers));
+        }
+
+        // Returns JSON text to a Scratch reporter block.
+        // Errors are also returned as JSON so they can be inspected in Scratch.
+        report(callback) {
+            try {
+                return JSON.stringify(callback());
+            } catch (error) {
+                return JSON.stringify({
+                    error: error.message || "An unknown error occurred."
+                });
+            }
+        }
+
+        // ==================================================
+        // ACTIVATION FUNCTIONS
+        // ==================================================
+
+        activate(value, activation) {
+            switch (activation || "none") {
+                case "relu":
+                    return Math.max(0, value);
+
+                case "sigmoid":
+                    // This version avoids overflow for very negative values.
+                    if (value >= 0) {
+                        return 1 / (1 + Math.exp(-value));
+                    } else {
+                        const exp = Math.exp(value);
+                        return exp / (1 + exp);
+                    }
+
+                case "tanh":
+                    return Math.tanh(value);
+
+                case "none":
+                case "linear":
+                    return value;
+
+                default:
+                    throw new Error("Unknown activation: " + activation);
+            }
+        }
+
+        // Calculates the derivative of an activation function.
+        activationDerivative(z, output, activation) {
+            switch (activation || "none") {
+                case "relu":
+                    return z > 0 ? 1 : 0;
+
+                case "sigmoid":
+                    return output * (1 - output);
+
+                case "tanh":
+                    return 1 - output * output;
+
+                case "none":
+                case "linear":
+                    return 1;
+
+                default:
+                    throw new Error("Unknown activation: " + activation);
+            }
+        }
+
+        // ==================================================
+        // NETWORK VALIDATION
+        // ==================================================
+
+        // Checks the layout and values of every neural-network layer.
         validateLayers(layers, inputCount) {
             if (!Array.isArray(layers) || layers.length === 0) {
                 throw new Error("Layers must be a non-empty array.");
@@ -226,70 +385,18 @@
                     }
                 }
 
-                // The next layer receives one input per neuron in this layer.
+                // The next layer receives one input from each neuron here.
                 expectedInputs = layer.weights.length;
             }
 
             return true;
         }
 
-        // --------------------------------------------------
-        // ACTIVATION FUNCTIONS
-        // --------------------------------------------------
-
-        // Applies an activation function to a value.
-        activate(value, activation) {
-            switch (activation || "none") {
-                case "relu":
-                    return Math.max(0, value);
-
-                case "sigmoid":
-                    // This form avoids overflow for very negative inputs.
-                    if (value >= 0) {
-                        return 1 / (1 + Math.exp(-value));
-                    } else {
-                        const exp = Math.exp(value);
-                        return exp / (1 + exp);
-                    }
-
-                case "tanh":
-                    return Math.tanh(value);
-
-                case "none":
-                case "linear":
-                    return value;
-
-                default:
-                    throw new Error("Unknown activation: " + activation);
-            }
-        }
-
-        // Calculates the derivative of an activation function.
-        activationDerivative(z, output, activation) {
-            switch (activation || "none") {
-                case "relu":
-                    return z > 0 ? 1 : 0;
-
-                case "sigmoid":
-                    return output * (1 - output);
-
-                case "tanh":
-                    return 1 - output * output;
-
-                case "none":
-                case "linear":
-                    return 1;
-
-                default:
-                    throw new Error("Unknown activation: " + activation);
-            }
-        }
-
-        // --------------------------------------------------
+        // ==================================================
         // FORWARD PROPAGATION
-        // --------------------------------------------------
+        // ==================================================
 
-        // Calculates the outputs of one layer.
+        // Calculates the output of one layer.
         layerForward(inputs, weights, biases, activation) {
             this.numberArray(inputs, "Inputs");
 
@@ -321,7 +428,7 @@
             return outputs;
         }
 
-        // Runs inputs through every layer in the network.
+        // Runs the inputs through every layer.
         forward(inputs, layers) {
             this.numberArray(inputs, "Inputs");
             this.validateLayers(layers, inputs.length);
@@ -340,8 +447,8 @@
             return current;
         }
 
-        // Runs forward propagation and saves the intermediate values
-        // that backpropagation will need later.
+        // Runs forward propagation while saving intermediate values.
+        // Backpropagation needs these values to calculate gradients.
         forwardWithCache(inputs, layers) {
             this.numberArray(inputs, "Inputs");
             this.validateLayers(layers, inputs.length);
@@ -379,11 +486,11 @@
             };
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // LOSS FUNCTIONS
-        // --------------------------------------------------
+        // ==================================================
 
-        // Calculates mean squared error.
+        // Mean squared error.
         mse(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
@@ -402,7 +509,7 @@
             return total / target.length;
         }
 
-        // Calculates mean absolute error.
+        // Mean absolute error.
         mae(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
@@ -420,7 +527,7 @@
             return total / target.length;
         }
 
-        // Calculates the derivative of MSE for each output.
+        // Derivative of mean squared error.
         mseDerivative(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
@@ -434,7 +541,7 @@
             );
         }
 
-        // Calculates the derivative of MAE for each output.
+        // Derivative of mean absolute error.
         maeDerivative(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
@@ -453,11 +560,11 @@
             });
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // BACKPROPAGATION
-        // --------------------------------------------------
+        // ==================================================
 
-        // Calculates gradients for all weights and biases.
+        // Calculates how much every weight and bias contributed to the error.
         backpropagation(inputs, layers, target) {
             this.numberArray(target, "Target");
 
@@ -471,7 +578,7 @@
             const layerCount = layers.length;
             const deltas = new Array(layerCount);
 
-            // Calculate the output layer's error.
+            // Start by calculating the output layer's error.
             const last = layerCount - 1;
             deltas[last] = [];
 
@@ -521,7 +628,7 @@
                 }
             }
 
-            // Calculate the gradient for each weight and bias.
+            // Calculate each weight gradient and bias gradient.
             const weightGradients = [];
             const biasGradients = [];
 
@@ -562,16 +669,11 @@
             };
         }
 
-        // --------------------------------------------------
-        // GRADIENT DESCENT AND TRAINING
-        // --------------------------------------------------
+        // ==================================================
+        // TRAINING
+        // ==================================================
 
-        // Makes a separate copy of the network.
-        copyLayers(layers) {
-            return JSON.parse(JSON.stringify(layers));
-        }
-
-        // Trains on one input and target pair.
+        // Trains on one example using gradient descent.
         trainOne(inputs, layers, target, learningRate) {
             if (typeof learningRate !== "number" ||
                 !Number.isFinite(learningRate) ||
@@ -584,7 +686,6 @@
             const result = this.backpropagation(inputs, layers, target);
             const updatedLayers = this.copyLayers(layers);
 
-            // Move every weight and bias in the direction that reduces loss.
             for (let layerIndex = 0;
                 layerIndex < updatedLayers.length;
                 layerIndex++) {
@@ -608,7 +709,6 @@
                 }
             }
 
-            // Reject invalid values instead of silently keeping a broken network.
             this.validateLayers(updatedLayers, inputs.length);
 
             return {
@@ -621,7 +721,7 @@
             };
         }
 
-        // Measures average loss across the dataset without training.
+        // Measures the average loss across a dataset without training.
         evaluateDataset(layers, examples) {
             let totalLoss = 0;
 
@@ -633,7 +733,7 @@
             return totalLoss / examples.length;
         }
 
-        // Checks the training examples before training begins.
+        // Checks all training examples before training begins.
         validateDataset(layers, examples) {
             if (!Array.isArray(examples) || examples.length === 0) {
                 throw new Error("Examples must be a non-empty array.");
@@ -646,15 +746,8 @@
                     throw new Error("Example " + i + " is invalid.");
                 }
 
-                this.numberArray(
-                    example.inputs,
-                    "Example " + i + " inputs"
-                );
-
-                this.numberArray(
-                    example.target,
-                    "Example " + i + " target"
-                );
+                this.numberArray(example.inputs, "Example " + i + " inputs");
+                this.numberArray(example.target, "Example " + i + " target");
 
                 const prediction = this.forward(example.inputs, layers);
 
@@ -667,8 +760,7 @@
             }
         }
 
-        // Trains through a dataset for several epochs.
-        // An epoch is one complete pass through all examples.
+        // Trains on every example for the requested number of epochs.
         trainOnDataset(layers, examples, epochs, learningRate) {
             if (!Number.isInteger(epochs) || epochs < 1 || epochs > 10000) {
                 throw new Error(
@@ -688,10 +780,8 @@
                 throw new Error("Examples must be a non-empty array.");
             }
 
-            // Train a copy. The supplied original layers are not modified.
             let currentLayers = this.copyLayers(layers);
 
-            // Validate every example before starting.
             this.validateDataset(currentLayers, examples);
 
             const initialLoss = this.evaluateDataset(
@@ -701,9 +791,8 @@
 
             const lossHistory = [];
 
-            // Repeat the complete dataset for each epoch.
             for (let epoch = 0; epoch < epochs; epoch++) {
-                // Update the network once for every example.
+                // Train once on every example in this epoch.
                 for (const example of examples) {
                     const result = this.trainOne(
                         example.inputs,
@@ -715,7 +804,7 @@
                     currentLayers = result.updatedLayers;
                 }
 
-                // Measure loss after all updates in this epoch.
+                // Measure loss after finishing the complete epoch.
                 const epochLoss = this.evaluateDataset(
                     currentLayers,
                     examples
@@ -739,26 +828,206 @@
             };
         }
 
-        // --------------------------------------------------
-        // RESULT AND ERROR HANDLING
-        // --------------------------------------------------
+        // ==================================================
+        // TEXT TOKENIZER
+        // ==================================================
 
-        // Gives Scratch JSON text, including useful errors if something fails.
-        report(callback) {
-            try {
-                return JSON.stringify(callback());
-            } catch (error) {
-                return JSON.stringify({
-                    error: error.message || "An unknown error occurred."
-                });
-            }
+        // Special tokens have permanent positions in every vocabulary.
+        //
+        // ID 0 = padding
+        // ID 1 = unknown word
+        // ID 2 = beginning of a sequence
+        // ID 3 = end of a sequence
+
+        get specialTokens() {
+            return ["<PAD>", "<UNK>", "<BOS>", "<EOS>"];
         }
 
-        // --------------------------------------------------
-        // SCRATCH BLOCK FUNCTIONS
-        // --------------------------------------------------
+        // Splits text into lowercase words, contractions, numbers, and punctuation.
+        tokenize(text) {
+            if (typeof text !== "string") {
+                throw new Error("Text must be a string.");
+            }
 
-        // Basic neuron calculation.
+            // Normalize different forms of the same character.
+            // Lowercase makes "Hello" and "hello" the same token.
+            const normalized = text.normalize("NFKC").toLowerCase();
+
+            // Keep apostrophes inside contractions such as "don't".
+            // Separate punctuation so it can receive its own vocabulary ID.
+            const matches = normalized.match(
+                /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*|[^\s\p{L}\p{N}]/gu
+            );
+
+            return matches || [];
+        }
+
+        // ==================================================
+        // VOCABULARY
+        // ==================================================
+
+        // Checks whether a vocabulary has the required structure.
+        validateVocabulary(vocabulary) {
+            if (!vocabulary || typeof vocabulary !== "object" ||
+                !Array.isArray(vocabulary.tokens)) {
+                throw new Error(
+                    'Vocabulary must look like {"tokens":[...]} .'
+                );
+            }
+
+            const special = this.specialTokens;
+
+            if (vocabulary.tokens.length < special.length) {
+                throw new Error("Vocabulary is missing special tokens.");
+            }
+
+            // These four IDs must never change.
+            for (let i = 0; i < special.length; i++) {
+                if (vocabulary.tokens[i] !== special[i]) {
+                    throw new Error(
+                        "Vocabulary special tokens must occupy IDs 0 through 3."
+                    );
+                }
+            }
+
+            const seen = new Set();
+
+            for (const token of vocabulary.tokens) {
+                if (typeof token !== "string" || token.length === 0) {
+                    throw new Error("Vocabulary tokens must be non-empty strings.");
+                }
+
+                if (seen.has(token)) {
+                    throw new Error("Vocabulary contains a duplicate token: " + token);
+                }
+
+                seen.add(token);
+            }
+
+            return true;
+        }
+
+        // Builds a new vocabulary from text.
+        createVocabularyFromText(text) {
+            const words = this.tokenize(text);
+            const tokens = this.specialTokens.slice();
+            const seen = new Set(tokens);
+
+            // Give each new token the next available ID.
+            for (const word of words) {
+                if (!seen.has(word)) {
+                    tokens.push(word);
+                    seen.add(word);
+                }
+            }
+
+            return { tokens };
+        }
+
+        // Adds new words without changing any existing token IDs.
+        addTextToVocabulary(text, vocabulary) {
+            this.validateVocabulary(vocabulary);
+
+            const words = this.tokenize(text);
+            const updatedTokens = vocabulary.tokens.slice();
+            const seen = new Set(updatedTokens);
+
+            for (const word of words) {
+                if (!seen.has(word)) {
+                    updatedTokens.push(word);
+                    seen.add(word);
+                }
+            }
+
+            return { tokens: updatedTokens };
+        }
+
+        // Finds the numeric ID of a token.
+        // Unknown tokens use the UNK ID, which is 1.
+        getTokenID(token, vocabulary) {
+            const id = vocabulary.tokens.indexOf(token);
+
+            return id === -1 ? 1 : id;
+        }
+
+        // ==================================================
+        // TEXT ENCODING
+        // ==================================================
+
+        // Turns text into numerical IDs.
+        // BOS and EOS mark where the text sequence begins and ends.
+        encodeTextToIDs(text, vocabulary) {
+            this.validateVocabulary(vocabulary);
+
+            const words = this.tokenize(text);
+            const ids = [];
+
+            // Beginning of sequence.
+            ids.push(2);
+
+            for (const word of words) {
+                ids.push(this.getTokenID(word, vocabulary));
+            }
+
+            // End of sequence.
+            ids.push(3);
+
+            return ids;
+        }
+
+        // ==================================================
+        // TEXT DECODING
+        // ==================================================
+
+        // Converts numerical IDs back into readable text.
+        decodeIDsToText(ids, vocabulary) {
+            this.validateVocabulary(vocabulary);
+
+            if (!Array.isArray(ids)) {
+                throw new Error("Token IDs must be an array.");
+            }
+
+            const decodedTokens = [];
+
+            for (const id of ids) {
+                if (!Number.isInteger(id)) {
+                    throw new Error("Every token ID must be a whole number.");
+                }
+
+                if (id < 0 || id >= vocabulary.tokens.length) {
+                    throw new Error("Token ID " + id + " is outside the vocabulary.");
+                }
+
+                const token = vocabulary.tokens[id];
+
+                // Padding and beginning markers are not visible in normal text.
+                if (token === "<PAD>" || token === "<BOS>") {
+                    continue;
+                }
+
+                // Stop reading when the sequence ends.
+                if (token === "<EOS>") {
+                    break;
+                }
+
+                decodedTokens.push(token);
+            }
+
+            // Put spaces between words, but attach common punctuation.
+            let output = decodedTokens.join(" ");
+
+            output = output
+                .replace(/\s+([,.;:!?%])/gu, "$1")
+                .replace(/([([{])\s+/gu, "$1")
+                .replace(/\s+([)\]}])/gu, "$1");
+
+            return output;
+        }
+
+        // ==================================================
+        // ORIGINAL SCRATCH BLOCK FUNCTIONS
+        // ==================================================
+
         calculateNeuron(args) {
             const x1 = Number(args.X1);
             const x2 = Number(args.X2);
@@ -769,12 +1038,10 @@
             return x1 * w1 + x2 * w2 + bias;
         }
 
-        // ReLU activation block.
         relu(args) {
             return Math.max(0, Number(args.X));
         }
 
-        // Sigmoid activation block.
         sigmoid(args) {
             const x = Number(args.X);
 
@@ -786,12 +1053,10 @@
             return exp / (1 + exp);
         }
 
-        // Tanh activation block.
         tanh(args) {
             return Math.tanh(Number(args.X));
         }
 
-        // Calculates one layer.
         calculateLayer(args) {
             return this.report(() => {
                 const inputs = this.numberArray(
@@ -799,15 +1064,8 @@
                     "Inputs"
                 );
 
-                const weights = this.parseJSON(
-                    args.WEIGHTS,
-                    "Weights"
-                );
-
-                const biases = this.parseJSON(
-                    args.BIASES,
-                    "Biases"
-                );
+                const weights = this.parseJSON(args.WEIGHTS, "Weights");
+                const biases = this.parseJSON(args.BIASES, "Biases");
 
                 return this.layerForward(
                     inputs,
@@ -818,135 +1076,66 @@
             });
         }
 
-        // Calculates a complete network.
         calculateNetwork(args) {
             return this.report(() => {
-                const inputs = this.parseJSON(
-                    args.INPUTS,
-                    "Inputs"
-                );
-
-                const layers = this.parseJSON(
-                    args.LAYERS,
-                    "Layers"
-                );
+                const inputs = this.parseJSON(args.INPUTS, "Inputs");
+                const layers = this.parseJSON(args.LAYERS, "Layers");
 
                 return this.forward(inputs, layers);
             });
         }
 
-        // Calculates MSE.
         calculateMSE(args) {
             return this.report(() => {
-                const target = this.parseJSON(
-                    args.TARGET,
-                    "Target"
-                );
-
-                const prediction = this.parseJSON(
-                    args.PREDICTION,
-                    "Prediction"
-                );
+                const target = this.parseJSON(args.TARGET, "Target");
+                const prediction = this.parseJSON(args.PREDICTION, "Prediction");
 
                 return this.mse(target, prediction);
             });
         }
 
-        // Calculates MAE.
         calculateMAE(args) {
             return this.report(() => {
-                const target = this.parseJSON(
-                    args.TARGET,
-                    "Target"
-                );
-
-                const prediction = this.parseJSON(
-                    args.PREDICTION,
-                    "Prediction"
-                );
+                const target = this.parseJSON(args.TARGET, "Target");
+                const prediction = this.parseJSON(args.PREDICTION, "Prediction");
 
                 return this.mae(target, prediction);
             });
         }
 
-        // Calculates the MSE derivative.
         calculateMSEDerivative(args) {
             return this.report(() => {
-                const target = this.parseJSON(
-                    args.TARGET,
-                    "Target"
-                );
-
-                const prediction = this.parseJSON(
-                    args.PREDICTION,
-                    "Prediction"
-                );
+                const target = this.parseJSON(args.TARGET, "Target");
+                const prediction = this.parseJSON(args.PREDICTION, "Prediction");
 
                 return this.mseDerivative(target, prediction);
             });
         }
 
-        // Calculates the MAE derivative.
         calculateMAEDerivative(args) {
             return this.report(() => {
-                const target = this.parseJSON(
-                    args.TARGET,
-                    "Target"
-                );
-
-                const prediction = this.parseJSON(
-                    args.PREDICTION,
-                    "Prediction"
-                );
+                const target = this.parseJSON(args.TARGET, "Target");
+                const prediction = this.parseJSON(args.PREDICTION, "Prediction");
 
                 return this.maeDerivative(target, prediction);
             });
         }
 
-        // Calculates gradients using backpropagation.
         calculateBackpropagation(args) {
             return this.report(() => {
-                const inputs = this.parseJSON(
-                    args.INPUTS,
-                    "Inputs"
-                );
+                const inputs = this.parseJSON(args.INPUTS, "Inputs");
+                const layers = this.parseJSON(args.LAYERS, "Layers");
+                const target = this.parseJSON(args.TARGET, "Target");
 
-                const layers = this.parseJSON(
-                    args.LAYERS,
-                    "Layers"
-                );
-
-                const target = this.parseJSON(
-                    args.TARGET,
-                    "Target"
-                );
-
-                return this.backpropagation(
-                    inputs,
-                    layers,
-                    target
-                );
+                return this.backpropagation(inputs, layers, target);
             });
         }
 
-        // Trains the network on one example.
         trainNetwork(args) {
             return this.report(() => {
-                const inputs = this.parseJSON(
-                    args.INPUTS,
-                    "Inputs"
-                );
-
-                const layers = this.parseJSON(
-                    args.LAYERS,
-                    "Layers"
-                );
-
-                const target = this.parseJSON(
-                    args.TARGET,
-                    "Target"
-                );
-
+                const inputs = this.parseJSON(args.INPUTS, "Inputs");
+                const layers = this.parseJSON(args.LAYERS, "Layers");
+                const target = this.parseJSON(args.TARGET, "Target");
                 const learningRate = Number(args.RATE);
 
                 return this.trainOne(
@@ -958,19 +1147,10 @@
             });
         }
 
-        // Trains the network on multiple examples and epochs.
         trainDataset(args) {
             return this.report(() => {
-                const layers = this.parseJSON(
-                    args.LAYERS,
-                    "Layers"
-                );
-
-                const examples = this.parseJSON(
-                    args.EXAMPLES,
-                    "Examples"
-                );
-
+                const layers = this.parseJSON(args.LAYERS, "Layers");
+                const examples = this.parseJSON(args.EXAMPLES, "Examples");
                 const epochs = Number(args.EPOCHS);
                 const learningRate = Number(args.RATE);
 
@@ -980,6 +1160,88 @@
                     epochs,
                     learningRate
                 );
+            });
+        }
+
+        // ==================================================
+        // NEW SCRATCH TEXT BLOCK FUNCTIONS
+        // ==================================================
+
+        // Returns the tokens in a sentence as JSON.
+        tokenizeText(args) {
+            return this.report(() => {
+                return this.tokenize(args.TEXT);
+            });
+        }
+
+        // Creates a new vocabulary from text.
+        createVocabulary(args) {
+            return this.report(() => {
+                return this.createVocabularyFromText(args.TEXT);
+            });
+        }
+
+        // Adds text to a vocabulary without changing old IDs.
+        addToVocabulary(args) {
+            return this.report(() => {
+                const vocabulary = this.parseJSON(
+                    args.VOCAB,
+                    "Vocabulary"
+                );
+
+                return this.addTextToVocabulary(
+                    args.TEXT,
+                    vocabulary
+                );
+            });
+        }
+
+        // Converts text into numerical IDs.
+        encodeText(args) {
+            return this.report(() => {
+                const vocabulary = this.parseJSON(
+                    args.VOCAB,
+                    "Vocabulary"
+                );
+
+                return this.encodeTextToIDs(
+                    args.TEXT,
+                    vocabulary
+                );
+            });
+        }
+
+        // Converts numerical IDs back into text.
+        decodeTokens(args) {
+            return this.report(() => {
+                const ids = this.parseJSON(
+                    args.TOKENS,
+                    "Token IDs"
+                );
+
+                const vocabulary = this.parseJSON(
+                    args.VOCAB,
+                    "Vocabulary"
+                );
+
+                return this.decodeIDsToText(
+                    ids,
+                    vocabulary
+                );
+            });
+        }
+
+        // Returns the number of tokens in a vocabulary.
+        vocabularySize(args) {
+            return this.report(() => {
+                const vocabulary = this.parseJSON(
+                    args.VOCAB,
+                    "Vocabulary"
+                );
+
+                this.validateVocabulary(vocabulary);
+
+                return vocabulary.tokens.length;
             });
         }
     }
