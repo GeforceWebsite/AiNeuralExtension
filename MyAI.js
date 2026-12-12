@@ -210,7 +210,7 @@
                                 defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"]}'
                             },
                             DIMENSIONS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 8},
-                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 42}
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
                         }
                     },
                     {
@@ -226,7 +226,7 @@
                                 type: Scratch.ArgumentType.STRING,
                                 defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world","new"]}'
                             },
-                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 42}
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
                         }
                     },
                     {
@@ -280,7 +280,21 @@
                             },
                             EMBEDDINGS: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
                             HIDDEN: {type: Scratch.ArgumentType.NUMBER, defaultValue: 16},
-                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 42}
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
+                        }
+                    },
+                    {
+                        opcode: "updateSequenceModel",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "update sequence model [MODEL] vocabulary [VOCAB] embeddings [EMBEDDINGS] seed [SEED]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            },
+                            EMBEDDINGS: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
                         }
                     },
                     {
@@ -1360,6 +1374,104 @@
             return model;
         }
 
+        // Updates an existing language model after the vocabulary or embeddings grow.
+        // Existing learned weights and token IDs are preserved. Only new output rows
+        // are initialized; the latest external embedding table is copied into the model.
+        synchronizeSequenceModel(model, vocabulary, embeddingTable, seed) {
+            this.validateSequenceModel(model);
+            this.validateVocabulary(vocabulary);
+            this.validateEmbeddings(embeddingTable);
+
+            if (!Number.isFinite(seed)) {
+                throw new Error("Seed must be a finite number.");
+            }
+
+            const oldVocabularySize = model.vocabularySize;
+            const newVocabularySize = vocabulary.tokens.length;
+            const H = model.hiddenSize;
+            const E = model.embeddingDimensions;
+
+            if (newVocabularySize < oldVocabularySize) {
+                throw new Error("The new vocabulary cannot be shorter than the existing model vocabulary.");
+            }
+
+            // Existing IDs are permanent: the new vocabulary must retain the old prefix.
+            for (let i = 0; i < oldVocabularySize; i++) {
+                if (vocabulary.tokens[i] !== model.tokens[i]) {
+                    throw new Error("Vocabulary order changed. Existing model token IDs must not be rearranged.");
+                }
+            }
+
+            // The embedding table and vocabulary must describe exactly the same token IDs.
+            if (embeddingTable.vocabularySize !== newVocabularySize) {
+                throw new Error("Vocabulary and embedding table sizes do not match.");
+            }
+
+            for (let i = 0; i < newVocabularySize; i++) {
+                if (embeddingTable.tokens[i] !== vocabulary.tokens[i]) {
+                    throw new Error("Vocabulary and embedding token order do not match.");
+                }
+            }
+
+            if (embeddingTable.dimensions !== E) {
+                throw new Error("Embedding dimensions cannot change while updating an existing model.");
+            }
+
+            // Keep the same practical size limit used when initially creating the model.
+            if (newVocabularySize * H + H * H + H * E > 2000000) {
+                throw new Error("Updated sequence model is too large for this browser project.");
+            }
+
+            // Copy the latest embeddings. The PAD vector is always kept at zero.
+            const synchronizedEmbeddings = embeddingTable.values.map(row => row.slice());
+            synchronizedEmbeddings[0] = new Array(E).fill(0);
+
+            // Copy the existing output parameters so this operation never changes
+            // already-learned rows in the input model.
+            const outputWeights = model.outputWeights.map(row => row.slice());
+            const outputBiases = model.outputBiases.slice();
+
+            const addedTokens = newVocabularySize - oldVocabularySize;
+
+            if (addedTokens > 0) {
+                // Match createSequenceModel's seeded initialization order:
+                // input weights, recurrent weights, then output weights.
+                // Skipping the already-existing output rows makes appended rows
+                // deterministic and independent of how many batches were added.
+                const random = this.seededRandom(seed);
+                const valuesToSkip = H * E + H * H + oldVocabularySize * H;
+
+                for (let i = 0; i < valuesToSkip; i++) {
+                    random();
+                }
+
+                const outputLimit = Math.sqrt(1 / H);
+
+                for (let token = 0; token < addedTokens; token++) {
+                    const row = new Array(H);
+
+                    for (let h = 0; h < H; h++) {
+                        row[h] = (random() * 2 - 1) * outputLimit;
+                    }
+
+                    outputWeights.push(row);
+                    outputBiases.push(0);
+                }
+            }
+
+            const updatedModel = {
+                ...model,
+                vocabularySize: newVocabularySize,
+                tokens: vocabulary.tokens.slice(),
+                embeddings: synchronizedEmbeddings,
+                outputWeights,
+                outputBiases
+            };
+
+            this.validateSequenceModel(updatedModel);
+            return updatedModel;
+        }
+
         // Converts output scores into probabilities.
         // PAD and BOS are blocked because they should not be generated as words.
         softmaxLanguage(logits) {
@@ -1524,7 +1636,7 @@
             };
         }
 
-        // Returns model dimensions so we can inspect its architecture.
+        // Returns model dimensions so we can inspect the architecture.
         getSequenceModelInfo(model) {
             this.validateSequenceModel(model);
 
@@ -1729,6 +1841,15 @@
                 this.parseJSON(args.VOCAB, "Vocabulary"),
                 this.parseJSON(args.EMBEDDINGS, "Embedding table"),
                 Number(args.HIDDEN),
+                Number(args.SEED)
+            ));
+        }
+
+        updateSequenceModel(args) {
+            return this.report(() => this.synchronizeSequenceModel(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.EMBEDDINGS, "Embedding table"),
                 Number(args.SEED)
             ));
         }
