@@ -298,6 +298,36 @@
                         }
                     },
                     {
+                        opcode: "trainSequenceModel",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "train sequence model [MODEL] vocabulary [VOCAB] dataset [DATASET] epochs [EPOCHS] learning rate [RATE] BPTT length [WINDOW]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'},
+                            DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"},{"text":"my name is gef"}]'},
+                            EPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01},
+                            WINDOW: {type: Scratch.ArgumentType.NUMBER, defaultValue: 32}
+                        }
+                    },
+                    {
+                        opcode: "setSequenceModelName",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "set model [MODEL] name to [NAME]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            NAME: {type: Scratch.ArgumentType.STRING, defaultValue: "GEF"}
+                        }
+                    },
+                    {
+                        opcode: "sequenceModelName",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "model name [MODEL]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
+                        }
+                    },
+                    {
                         opcode: "runSequence",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "run sequence token IDs [TOKENS] model [MODEL]",
@@ -1355,6 +1385,7 @@
 
             const model = {
                 type: "myai-rnn-v1",
+                identity: {name: "GEF"},
                 vocabularySize: V,
                 embeddingDimensions: E,
                 hiddenSize: H,
@@ -1513,6 +1544,416 @@
             return probabilities;
         }
 
+        // Converts a training dataset into token-ID sequences.
+        // Each item may be a raw ID array, {tokens:[...]}, or {text:"..."}.
+        prepareSequenceDataset(dataset, vocabulary, model) {
+            this.validateVocabulary(vocabulary);
+
+            if (!Array.isArray(dataset) || dataset.length === 0) {
+                throw new Error("Dataset must be a non-empty array of training examples.");
+            }
+
+            if (vocabulary.tokens.length !== model.vocabularySize) {
+                throw new Error("The training vocabulary size does not match the model. Update the model first.");
+            }
+
+            for (let i = 0; i < vocabulary.tokens.length; i++) {
+                if (vocabulary.tokens[i] !== model.tokens[i]) {
+                    throw new Error("Training vocabulary order does not match the model token IDs.");
+                }
+            }
+
+            const sequences = [];
+
+            for (let sampleIndex = 0; sampleIndex < dataset.length; sampleIndex++) {
+                const sample = dataset[sampleIndex];
+                let tokenIDs;
+
+                if (Array.isArray(sample)) {
+                    tokenIDs = sample.slice();
+                } else if (sample && typeof sample === "object") {
+                    if (Array.isArray(sample.tokens)) {
+                        tokenIDs = sample.tokens.slice();
+                    } else if (typeof sample.text === "string") {
+                        tokenIDs = this.encodeTextToIDs(sample.text, vocabulary);
+                    } else {
+                        throw new Error("Dataset example " + sampleIndex + " needs a tokens array or text string.");
+                    }
+                } else {
+                    throw new Error("Dataset example " + sampleIndex + " is invalid.");
+                }
+
+                if (tokenIDs.length < 2) {
+                    throw new Error("Dataset example " + sampleIndex + " needs at least two tokens.");
+                }
+
+                if (tokenIDs.length > 512) {
+                    throw new Error("Dataset example " + sampleIndex + " is longer than the 512-token limit.");
+                }
+
+                for (let i = 0; i < tokenIDs.length; i++) {
+                    const id = tokenIDs[i];
+
+                    if (!Number.isInteger(id) || id < 0 || id >= model.vocabularySize) {
+                        throw new Error("Dataset example " + sampleIndex + " contains an invalid token ID at position " + i + ".");
+                    }
+
+                    // PAD and BOS are masked by the language-model softmax, so they
+                    // cannot be used as targets. Normal encoded text starts with BOS
+                    // and ends with EOS, which is supported.
+                    if (i > 0 && (id === 0 || id === 2)) {
+                        throw new Error("PAD and BOS cannot be target tokens. Do not pad training sequences; encode each text separately.");
+                    }
+                }
+
+                sequences.push(tokenIDs);
+            }
+
+            return sequences;
+        }
+
+        // Calculates cross-entropy for one sequence without changing the model.
+        evaluateSequenceExample(tokenIDs, model) {
+            const H = model.hiddenSize;
+            const E = model.embeddingDimensions;
+            let hidden = new Array(H).fill(0);
+            let totalLoss = 0;
+            let count = tokenIDs.length - 1;
+
+            for (let t = 0; t < count; t++) {
+                const inputID = tokenIDs[t];
+                const targetID = tokenIDs[t + 1];
+                const embedding = model.embeddings[inputID];
+                const nextHidden = new Array(H);
+
+                for (let h = 0; h < H; h++) {
+                    let value = model.hiddenBiases[h];
+
+                    for (let e = 0; e < E; e++) {
+                        value += model.inputWeights[h][e] * embedding[e];
+                    }
+
+                    for (let j = 0; j < H; j++) {
+                        value += model.recurrentWeights[h][j] * hidden[j];
+                    }
+
+                    nextHidden[h] = Math.tanh(value);
+                }
+
+                hidden = nextHidden;
+
+                const logits = new Array(model.vocabularySize);
+
+                for (let token = 0; token < model.vocabularySize; token++) {
+                    let score = model.outputBiases[token];
+
+                    for (let h = 0; h < H; h++) {
+                        score += model.outputWeights[token][h] * hidden[h];
+                    }
+
+                    logits[token] = score;
+                }
+
+                const probabilities = this.softmaxLanguage(logits);
+                totalLoss -= Math.log(Math.max(probabilities[targetID], 1e-12));
+            }
+
+            return totalLoss / count;
+        }
+
+        // Trains one token sequence with truncated backpropagation through time.
+        // It updates output weights, input weights, recurrent weights, hidden biases,
+        // and the embeddings of tokens that appeared as inputs.
+        trainSequenceExample(model, tokenIDs, learningRate, bpttLength) {
+            const V = model.vocabularySize;
+            const E = model.embeddingDimensions;
+            const H = model.hiddenSize;
+            const timeSteps = tokenIDs.length - 1;
+            const zeroHidden = new Array(H).fill(0);
+            const hiddenStates = new Array(timeSteps);
+            let hidden = zeroHidden.slice();
+
+            // Forward pass: save each hidden state so BPTT can move backward later.
+            for (let t = 0; t < timeSteps; t++) {
+                const embedding = model.embeddings[tokenIDs[t]];
+                const nextHidden = new Array(H);
+
+                for (let h = 0; h < H; h++) {
+                    let value = model.hiddenBiases[h];
+
+                    for (let e = 0; e < E; e++) {
+                        value += model.inputWeights[h][e] * embedding[e];
+                    }
+
+                    for (let j = 0; j < H; j++) {
+                        value += model.recurrentWeights[h][j] * hidden[j];
+                    }
+
+                    nextHidden[h] = Math.tanh(value);
+                }
+
+                hidden = nextHidden;
+                hiddenStates[t] = hidden.slice();
+            }
+
+            // Allocate gradient arrays. The embedding gradients are sparse: only
+            // tokens used as inputs need a gradient vector.
+            const inputGradients = Array.from({length: H}, () => new Array(E).fill(0));
+            const recurrentGradients = Array.from({length: H}, () => new Array(H).fill(0));
+            const hiddenBiasGradients = new Array(H).fill(0);
+            const outputGradients = Array.from({length: V}, () => new Array(H).fill(0));
+            const outputBiasGradients = new Array(V).fill(0);
+            const embeddingGradients = new Map();
+            let totalLoss = 0;
+
+            // Work backward in windows. At a window boundary, the hidden state
+            // is treated as a constant; this is truncated BPTT.
+            for (let windowEnd = timeSteps; windowEnd > 0;) {
+                const windowStart = Math.max(0, windowEnd - bpttLength);
+                let nextHiddenDelta = new Array(H).fill(0);
+
+                for (let t = windowEnd - 1; t >= windowStart; t--) {
+                    const hiddenState = hiddenStates[t];
+                    const previousHidden = t === 0 ? zeroHidden : hiddenStates[t - 1];
+                    const targetID = tokenIDs[t + 1];
+                    const logits = new Array(V);
+
+                    // Recalculate the output scores for this hidden state.
+                    for (let token = 0; token < V; token++) {
+                        let score = model.outputBiases[token];
+
+                        for (let h = 0; h < H; h++) {
+                            score += model.outputWeights[token][h] * hiddenState[h];
+                        }
+
+                        logits[token] = score;
+                    }
+
+                    const probabilities = this.softmaxLanguage(logits);
+                    totalLoss -= Math.log(Math.max(probabilities[targetID], 1e-12));
+
+                    // Cross-entropy + softmax derivative: probability - target.
+                    const hiddenGradient = new Array(H).fill(0);
+
+                    for (let token = 0; token < V; token++) {
+                        const outputDelta = probabilities[token] -
+                            (token === targetID ? 1 : 0);
+
+                        outputBiasGradients[token] += outputDelta;
+
+                        for (let h = 0; h < H; h++) {
+                            outputGradients[token][h] += outputDelta * hiddenState[h];
+                            hiddenGradient[h] += model.outputWeights[token][h] * outputDelta;
+                        }
+                    }
+
+                    // Carry the derivative backward through the recurrent connection.
+                    for (let h = 0; h < H; h++) {
+                        for (let j = 0; j < H; j++) {
+                            hiddenGradient[h] += model.recurrentWeights[j][h] * nextHiddenDelta[j];
+                        }
+                    }
+
+                    const hiddenDelta = new Array(H);
+
+                    for (let h = 0; h < H; h++) {
+                        const delta = hiddenGradient[h] *
+                            (1 - hiddenState[h] * hiddenState[h]);
+                        hiddenDelta[h] = delta;
+                        hiddenBiasGradients[h] += delta;
+
+                        for (let e = 0; e < E; e++) {
+                            inputGradients[h][e] += delta * model.embeddings[tokenIDs[t]][e];
+                        }
+
+                        for (let j = 0; j < H; j++) {
+                            recurrentGradients[h][j] += delta * previousHidden[j];
+                        }
+                    }
+
+                    const inputTokenID = tokenIDs[t];
+
+                    // Backpropagate into the input embedding row.
+                    if (inputTokenID !== 0) {
+                        if (!embeddingGradients.has(inputTokenID)) {
+                            embeddingGradients.set(inputTokenID, new Array(E).fill(0));
+                        }
+
+                        const rowGradient = embeddingGradients.get(inputTokenID);
+
+                        for (let e = 0; e < E; e++) {
+                            let gradient = 0;
+
+                            for (let h = 0; h < H; h++) {
+                                gradient += model.inputWeights[h][e] * hiddenDelta[h];
+                            }
+
+                            rowGradient[e] += gradient;
+                        }
+                    }
+
+                    nextHiddenDelta = hiddenDelta;
+                }
+
+                windowEnd = windowStart;
+            }
+
+            // Average gradients across the sequence and apply gradient clipping.
+            const scale = 1 / timeSteps;
+            const clip = value => Math.max(-5, Math.min(5, value * scale));
+
+            for (let h = 0; h < H; h++) {
+                model.hiddenBiases[h] -= learningRate * clip(hiddenBiasGradients[h]);
+
+                for (let e = 0; e < E; e++) {
+                    model.inputWeights[h][e] -= learningRate * clip(inputGradients[h][e]);
+                }
+
+                for (let j = 0; j < H; j++) {
+                    model.recurrentWeights[h][j] -= learningRate * clip(recurrentGradients[h][j]);
+                }
+            }
+
+            for (let token = 0; token < V; token++) {
+                model.outputBiases[token] -= learningRate * clip(outputBiasGradients[token]);
+
+                for (let h = 0; h < H; h++) {
+                    model.outputWeights[token][h] -= learningRate *
+                        clip(outputGradients[token][h]);
+                }
+            }
+
+            for (const [tokenID, gradient] of embeddingGradients.entries()) {
+                for (let e = 0; e < E; e++) {
+                    model.embeddings[tokenID][e] -= learningRate * clip(gradient[e]);
+                }
+            }
+
+            // Never allow the padding embedding to drift away from zero.
+            model.embeddings[0] = new Array(E).fill(0);
+
+            this.validateSequenceModel(model);
+
+            return {
+                loss: totalLoss / timeSteps,
+                predictedTokens: timeSteps,
+                updatedParameters: true
+            };
+        }
+
+        // Trains a complete dataset over multiple epochs.
+        // Dataset items can be text strings wrapped as {text:"..."}, token arrays,
+        // or objects containing token IDs as {tokens:[...]}.
+        trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength) {
+            this.validateSequenceModel(model);
+
+            if (!Number.isInteger(epochs) || epochs < 1 || epochs > 1000) {
+                throw new Error("Epochs must be a whole number from 1 to 1000.");
+            }
+
+            if (typeof learningRate !== "number" ||
+                !Number.isFinite(learningRate) || learningRate <= 0 || learningRate > 1) {
+                throw new Error("Learning rate must be greater than 0 and no more than 1.");
+            }
+
+            if (!Number.isInteger(bpttLength) || bpttLength < 1 || bpttLength > 512) {
+                throw new Error("BPTT length must be a whole number from 1 to 512.");
+            }
+
+            const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
+            let totalTrainingTokens = 0;
+
+            for (const sequence of sequences) {
+                totalTrainingTokens += sequence.length - 1;
+            }
+
+            // A rough work limit protects TurboWarp from accidentally freezing
+            // when a large vocabulary, long dataset, and many epochs are combined.
+            const estimatedOperations = totalTrainingTokens * epochs *
+                model.vocabularySize * model.hiddenSize;
+
+            if (estimatedOperations > 250000000) {
+                throw new Error("This training job is too large for one run. Use fewer epochs or fewer examples, train in smaller batches, or lower the model hidden size.");
+            }
+
+            // Copy the model so the input JSON is not mutated while training.
+            const trainedModel = JSON.parse(JSON.stringify(model));
+            if (!trainedModel.identity || typeof trainedModel.identity !== "object") {
+                trainedModel.identity = {name: "GEF"};
+            } else if (typeof trainedModel.identity.name !== "string") {
+                trainedModel.identity.name = "GEF";
+            }
+
+            const initialLosses = sequences.map(sequence =>
+                this.evaluateSequenceExample(sequence, trainedModel)
+            );
+            const initialLoss = initialLosses.reduce((sum, value) => sum + value, 0) /
+                initialLosses.length;
+
+            const lossHistory = [];
+            let tokensTrained = 0;
+
+            for (let epoch = 0; epoch < epochs; epoch++) {
+                let epochLoss = 0;
+
+                for (const sequence of sequences) {
+                    const result = this.trainSequenceExample(
+                        trainedModel,
+                        sequence,
+                        learningRate,
+                        bpttLength
+                    );
+
+                    epochLoss += result.loss;
+                    tokensTrained += result.predictedTokens;
+                }
+
+                const averageLoss = epochLoss / sequences.length;
+
+                if (!Number.isFinite(averageLoss)) {
+                    throw new Error("Training produced an invalid loss.");
+                }
+
+                lossHistory.push(averageLoss);
+            }
+
+            this.validateSequenceModel(trainedModel);
+
+            return {
+                trainedModel,
+                modelName: trainedModel.identity.name,
+                epochs,
+                learningRate,
+                bpttLength,
+                examplesTrained: sequences.length * epochs,
+                tokensTrained,
+                initialLoss,
+                finalLoss: lossHistory[lossHistory.length - 1],
+                lossHistory
+            };
+        }
+
+        // Sets or changes the model's stored identity without changing its weights.
+        setLanguageModelName(model, name) {
+            this.validateSequenceModel(model);
+
+            if (typeof name !== "string" || name.trim().length === 0) {
+                throw new Error("The model name must be a non-empty string.");
+            }
+
+            const updated = JSON.parse(JSON.stringify(model));
+            updated.identity = {name: name.trim()};
+            return updated;
+        }
+
+        // Reads the name stored inside the model.
+        getLanguageModelName(model) {
+            this.validateSequenceModel(model);
+            return model.identity && typeof model.identity.name === "string"
+                ? model.identity.name
+                : "Unnamed model";
+        }
+
         // Processes input tokens in order.
         // The hidden state carries information forward from earlier tokens.
         runSequenceForward(tokenIDs, model) {
@@ -1642,6 +2083,7 @@
 
             return {
                 type: model.type,
+                name: model.identity && typeof model.identity.name === "string" ? model.identity.name : "Unnamed model",
                 vocabularySize: model.vocabularySize,
                 embeddingDimensions: model.embeddingDimensions,
                 hiddenSize: model.hiddenSize,
@@ -1851,6 +2293,30 @@
                 this.parseJSON(args.VOCAB, "Vocabulary"),
                 this.parseJSON(args.EMBEDDINGS, "Embedding table"),
                 Number(args.SEED)
+            ));
+        }
+
+        trainSequenceModel(args) {
+            return this.report(() => this.trainLanguageModel(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.DATASET, "Training dataset"),
+                Number(args.EPOCHS),
+                Number(args.RATE),
+                Number(args.WINDOW)
+            ));
+        }
+
+        setSequenceModelName(args) {
+            return this.report(() => this.setLanguageModelName(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                args.NAME
+            ));
+        }
+
+        sequenceModelName(args) {
+            return this.report(() => this.getLanguageModelName(
+                this.parseJSON(args.MODEL, "Sequence model")
             ));
         }
 
