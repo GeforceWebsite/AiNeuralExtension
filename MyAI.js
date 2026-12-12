@@ -1,796 +1,988 @@
 
 (function (Scratch) {
-    'use strict';
-
-    // ==================================================
-    // MY AI - MASTER EXTENSION
-    // VERSION 0.5D
-    //
-    // NEW:
-    // Gradient descent and parameter updates.
-    //
-    // All previous blocks are preserved.
-    // ==================================================
+    "use strict";
 
     class MyAI {
-
         getInfo() {
             return {
-                id: 'myai',
-                name: 'My AI',
+                id: "myai",
+                name: "My AI",
+                color1: "#3978C5",
+                color2: "#285B9B",
+                color3: "#194477",
 
                 blocks: [
                     {
-                        opcode: 'calculateNeuron',
+                        opcode: "calculateNeuron",
                         blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate neuron x1 [X1] x2 [X2] w1 [W1] w2 [W2] bias [BIAS]',
+                        text: "calculate neuron x1 [X1] x2 [X2] w1 [W1] w2 [W2] bias [BIAS]",
                         arguments: {
-                            X1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2 },
-                            X2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 3 },
-                            W1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.5 },
-                            W2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.2 },
-                            BIAS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.1 }
-                        }
-                    },
-
-                    {
-                        opcode: 'relu',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'ReLU [X]',
-                        arguments: {
-                            X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2 }
+                            X1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+                            X2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+                            W1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+                            W2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+                            BIAS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }
                         }
                     },
                     {
-                        opcode: 'sigmoid',
+                        opcode: "relu",
                         blockType: Scratch.BlockType.REPORTER,
-                        text: 'sigmoid [X]',
+                        text: "ReLU [X]",
                         arguments: {
-                            X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2 }
+                            X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }
                         }
                     },
                     {
-                        opcode: 'tanh',
+                        opcode: "sigmoid",
                         blockType: Scratch.BlockType.REPORTER,
-                        text: 'tanh [X]',
+                        text: "sigmoid [X]",
                         arguments: {
-                            X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2 }
+                            X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }
                         }
                     },
-
                     {
-                        opcode: 'calculateLayer',
+                        opcode: "tanh",
                         blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate layer inputs [INPUTS] weights [WEIGHTS] biases [BIASES] activation [ACTIVATION]',
+                        text: "tanh [X]",
                         arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: '[2,3]' },
-                            WEIGHTS: { type: Scratch.ArgumentType.STRING, defaultValue: '[[0.5,0.2],[0.1,0.4],[-0.3,0.8]]' },
-                            BIASES: { type: Scratch.ArgumentType.STRING, defaultValue: '[0.1,0,0.2]' },
-                            ACTIVATION: { type: Scratch.ArgumentType.STRING, menu: 'ACTIVATION_MENU' }
+                            X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }
                         }
                     },
-
                     {
-                        opcode: 'calculateNetwork',
+                        opcode: "calculateLayer",
                         blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate network inputs [INPUTS] layers [LAYERS]',
+                        text: "calculate layer inputs [INPUTS] weights [WEIGHTS] biases [BIASES] activation [ACTIVATION]",
                         arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: '[2,3]' },
-                            LAYERS: {
+                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1,2]" },
+                            WEIGHTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[[1,1]]" },
+                            BIASES: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" },
+                            ACTIVATION: { type: Scratch.ArgumentType.STRING, defaultValue: "relu" }
+                        }
+                    },
+                    {
+                        opcode: "calculateNetwork",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "calculate network inputs [INPUTS] layers [LAYERS]",
+                        arguments: {
+                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1,2]" },
+                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" }
+                        }
+                    },
+                    {
+                        opcode: "calculateMSE",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "calculate MSE target [TARGET] prediction [PREDICTION]",
+                        arguments: {
+                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                        }
+                    },
+                    {
+                        opcode: "calculateMAE",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "calculate MAE target [TARGET] prediction [PREDICTION]",
+                        arguments: {
+                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                        }
+                    },
+                    {
+                        opcode: "calculateMSEDerivative",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "calculate MSE derivative target [TARGET] prediction [PREDICTION]",
+                        arguments: {
+                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                        }
+                    },
+                    {
+                        opcode: "calculateMAEDerivative",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "calculate MAE derivative target [TARGET] prediction [PREDICTION]",
+                        arguments: {
+                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                        }
+                    },
+                    {
+                        opcode: "calculateBackpropagation",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "calculate backpropagation inputs [INPUTS] layers [LAYERS] target [TARGET]",
+                        arguments: {
+                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" },
+                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" }
+                        }
+                    },
+                    {
+                        opcode: "trainNetwork",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "train network inputs [INPUTS] layers [LAYERS] target [TARGET] learning rate [RATE]",
+                        arguments: {
+                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" },
+                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
+                            RATE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01 }
+                        }
+                    },
+                    {
+                        opcode: "trainDataset",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "train dataset layers [LAYERS] examples [EXAMPLES] epochs [EPOCHS] learning rate [RATE]",
+                        arguments: {
+                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" },
+                            EXAMPLES: {
                                 type: Scratch.ArgumentType.STRING,
-                                defaultValue: '[{"weights":[[0.5,0.2],[0.1,0.4],[-0.3,0.8]],"biases":[0.1,0,0.2],"activation":"ReLU"},{"weights":[[0.2,0.4,-0.5],[-0.3,0.1,0.6]],"biases":[0.05,-0.2],"activation":"none"}]'
-                            }
-                        }
-                    },
-
-                    {
-                        opcode: 'calculateMSE',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate MSE target [TARGET] prediction [PREDICTION]',
-                        arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: '[0,1]' },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: '[-0.05,0.63]' }
-                        }
-                    },
-
-                    {
-                        opcode: 'calculateMAE',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate MAE target [TARGET] prediction [PREDICTION]',
-                        arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: '[0,1]' },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: '[-0.05,0.63]' }
-                        }
-                    },
-
-                    {
-                        opcode: 'calculateMSEDerivative',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate MSE derivative target [TARGET] prediction [PREDICTION]',
-                        arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: '[10,20]' },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: '[6,25]' }
-                        }
-                    },
-
-                    {
-                        opcode: 'calculateMAEDerivative',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate MAE derivative target [TARGET] prediction [PREDICTION]',
-                        arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: '[10,20]' },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: '[6,25]' }
-                        }
-                    },
-
-                    {
-                        opcode: 'calculateBackpropagation',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'calculate backpropagation inputs [INPUTS] layers [LAYERS] target [TARGET]',
-                        arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: '[2]' },
-                            LAYERS: {
-                                type: Scratch.ArgumentType.STRING,
-                                defaultValue: '[{"weights":[[3]],"biases":[0],"activation":"none"},{"weights":[[2]],"biases":[0],"activation":"none"}]'
+                                defaultValue: '[{"inputs":[1],"target":[2]}]'
                             },
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: '[20]' }
-                        }
-                    },
-
-                    // VERSION 0.5D: GRADIENT DESCENT
-                    {
-                        opcode: 'trainNetwork',
-                        blockType: Scratch.BlockType.REPORTER,
-                        text: 'train network inputs [INPUTS] layers [LAYERS] target [TARGET] learning rate [RATE]',
-                        arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: '[2]' },
-                            LAYERS: {
-                                type: Scratch.ArgumentType.STRING,
-                                defaultValue: '[{"weights":[[3]],"biases":[0],"activation":"none"},{"weights":[[2]],"biases":[0],"activation":"none"}]'
-                            },
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: '[20]' },
+                            EPOCHS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 },
                             RATE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01 }
                         }
                     }
-                ],
-
-                menus: {
-                    ACTIVATION_MENU: {
-                        acceptReporters: false,
-                        items: ['none', 'ReLU', 'Sigmoid', 'Tanh']
-                    }
-                }
+                ]
             };
         }
 
-        // ================================================
-        // BASIC NEURON
-        // ================================================
+        // --------------------------------------------------
+        // JSON AND VALIDATION HELPERS
+        // --------------------------------------------------
 
-        calculateNeuron(args) {
-            return args.X1 * args.W1 + args.X2 * args.W2 + args.BIAS;
-        }
-
-        // ================================================
-        // ACTIVATION FUNCTIONS
-        // ================================================
-
-        relu(args) {
-            return Math.max(0, args.X);
-        }
-
-        sigmoid(args) {
-            const x = args.X;
-
-            if (x >= 0) {
-                const exp = Math.exp(-x);
-                return 1 / (1 + exp);
-            } else {
-                const exp = Math.exp(x);
-                return exp / (1 + exp);
-            }
-        }
-
-        tanh(args) {
-            return Math.tanh(args.X);
-        }
-
-        // ================================================
-        // JSON HELPERS
-        // ================================================
-
-        parseJSON(raw, name) {
+        // Converts JSON text into JavaScript data.
+        parseJSON(value, name) {
             try {
-                return JSON.parse(String(raw));
+                return JSON.parse(value);
             } catch (error) {
-                throw new Error(name + ' contains invalid JSON.');
+                throw new Error(name + " must contain valid JSON.");
             }
         }
 
-        validateNumberArray(parsed, name) {
-            if (
-                !Array.isArray(parsed) ||
-                parsed.length === 0 ||
-                !parsed.every(value =>
-                    typeof value === 'number' &&
-                    Number.isFinite(value)
-                )
-            ) {
-                throw new Error(name + ' must be a nonempty array of finite numbers.');
+        // Makes sure an array contains finite numbers.
+        numberArray(value, name) {
+            if (!Array.isArray(value) || value.length === 0) {
+                throw new Error(name + " must be a non-empty number array.");
             }
 
-            return parsed;
-        }
-
-        validateNumberMatrix(parsed, name) {
-            if (
-                !Array.isArray(parsed) ||
-                parsed.length === 0 ||
-                !parsed.every(row =>
-                    Array.isArray(row) &&
-                    row.length > 0 &&
-                    row.every(value =>
-                        typeof value === 'number' &&
-                        Number.isFinite(value)
-                    )
-                )
-            ) {
-                throw new Error(name + ' must be a nonempty matrix of finite numbers.');
+            for (const number of value) {
+                if (typeof number !== "number" || !Number.isFinite(number)) {
+                    throw new Error(name + " must contain only finite numbers.");
+                }
             }
 
-            return parsed;
+            return value;
         }
 
-        parseNumberArray(raw, name) {
-            return this.validateNumberArray(this.parseJSON(raw, name), name);
+        // Checks every layer and its dimensions.
+        validateLayers(layers, inputCount) {
+            if (!Array.isArray(layers) || layers.length === 0) {
+                throw new Error("Layers must be a non-empty array.");
+            }
+
+            let expectedInputs = inputCount;
+
+            for (let layerIndex = 0; layerIndex < layers.length; layerIndex++) {
+                const layer = layers[layerIndex];
+
+                if (!layer || typeof layer !== "object") {
+                    throw new Error("Layer " + layerIndex + " is invalid.");
+                }
+
+                if (!Array.isArray(layer.weights) || layer.weights.length === 0) {
+                    throw new Error("Layer " + layerIndex + " needs weights.");
+                }
+
+                if (!Array.isArray(layer.biases) ||
+                    layer.biases.length !== layer.weights.length) {
+                    throw new Error(
+                        "Layer " + layerIndex +
+                        " has an incorrect number of biases."
+                    );
+                }
+
+                const activation = layer.activation || "none";
+
+                if (!["none", "linear", "relu", "sigmoid", "tanh"].includes(activation)) {
+                    throw new Error("Unsupported activation: " + activation);
+                }
+
+                for (let neuron = 0; neuron < layer.weights.length; neuron++) {
+                    const weights = layer.weights[neuron];
+
+                    if (!Array.isArray(weights) || weights.length !== expectedInputs) {
+                        throw new Error(
+                            "Layer " + layerIndex + " neuron " + neuron +
+                            " has the wrong number of weights."
+                        );
+                    }
+
+                    for (const weight of weights) {
+                        if (typeof weight !== "number" || !Number.isFinite(weight)) {
+                            throw new Error("Weights must be finite numbers.");
+                        }
+                    }
+
+                    if (typeof layer.biases[neuron] !== "number" ||
+                        !Number.isFinite(layer.biases[neuron])) {
+                        throw new Error("Biases must be finite numbers.");
+                    }
+                }
+
+                // The next layer receives one input per neuron in this layer.
+                expectedInputs = layer.weights.length;
+            }
+
+            return true;
         }
 
-        parseNumberMatrix(raw, name) {
-            return this.validateNumberMatrix(this.parseJSON(raw, name), name);
-        }
+        // --------------------------------------------------
+        // ACTIVATION FUNCTIONS
+        // --------------------------------------------------
 
-        // ================================================
-        // ACTIVATION SELECTION
-        // ================================================
-
-        applyActivation(value, activation) {
-            switch (String(activation).toLowerCase()) {
-                case 'none':
-                    return value;
-
-                case 'relu':
+        // Applies an activation function to a value.
+        activate(value, activation) {
+            switch (activation || "none") {
+                case "relu":
                     return Math.max(0, value);
 
-                case 'sigmoid':
+                case "sigmoid":
+                    // This form avoids overflow for very negative inputs.
                     if (value >= 0) {
-                        const exp = Math.exp(-value);
-                        return 1 / (1 + exp);
+                        return 1 / (1 + Math.exp(-value));
                     } else {
                         const exp = Math.exp(value);
                         return exp / (1 + exp);
                     }
 
-                case 'tanh':
+                case "tanh":
                     return Math.tanh(value);
 
+                case "none":
+                case "linear":
+                    return value;
+
                 default:
-                    throw new Error('Unknown activation function: ' + activation);
+                    throw new Error("Unknown activation: " + activation);
             }
         }
 
-        // ================================================
-        // ACTIVATION DERIVATIVES
-        // ================================================
-
-        activationDerivative(z, a, activation) {
-            switch (String(activation).toLowerCase()) {
-                case 'none':
-                    return 1;
-
-                case 'relu':
+        // Calculates the derivative of an activation function.
+        activationDerivative(z, output, activation) {
+            switch (activation || "none") {
+                case "relu":
                     return z > 0 ? 1 : 0;
 
-                case 'sigmoid':
-                    return a * (1 - a);
+                case "sigmoid":
+                    return output * (1 - output);
 
-                case 'tanh':
-                    return 1 - (a * a);
+                case "tanh":
+                    return 1 - output * output;
+
+                case "none":
+                case "linear":
+                    return 1;
 
                 default:
-                    throw new Error('Unknown activation derivative: ' + activation);
+                    throw new Error("Unknown activation: " + activation);
             }
         }
 
-        // ================================================
-        // LAYER CALCULATION
-        // ================================================
+        // --------------------------------------------------
+        // FORWARD PROPAGATION
+        // --------------------------------------------------
 
-        calculateLayerValues(inputs, weights, biases, activation) {
-            if (biases.length !== weights.length) {
-                throw new Error('There must be one bias for every neuron.');
+        // Calculates the outputs of one layer.
+        layerForward(inputs, weights, biases, activation) {
+            this.numberArray(inputs, "Inputs");
+
+            if (!Array.isArray(weights) || weights.length === 0) {
+                throw new Error("Weights must be a non-empty array.");
             }
 
-            return weights.map((neuronWeights, neuronIndex) => {
-                if (neuronWeights.length !== inputs.length) {
-                    throw new Error('Neuron ' + (neuronIndex + 1) + ' has an incorrect number of weights.');
+            if (!Array.isArray(biases) || biases.length !== weights.length) {
+                throw new Error("Bias count must match neuron count.");
+            }
+
+            const outputs = [];
+
+            for (let neuron = 0; neuron < weights.length; neuron++) {
+                if (!Array.isArray(weights[neuron]) ||
+                    weights[neuron].length !== inputs.length) {
+                    throw new Error("The number of weights must match the inputs.");
                 }
 
-                let sum = biases[neuronIndex];
+                let z = biases[neuron];
 
                 for (let i = 0; i < inputs.length; i++) {
-                    sum += inputs[i] * neuronWeights[i];
+                    z += inputs[i] * weights[neuron][i];
                 }
 
-                if (!Number.isFinite(sum)) {
-                    throw new Error('Neuron calculation produced a non-finite result.');
+                outputs.push(this.activate(z, activation));
+            }
+
+            return outputs;
+        }
+
+        // Runs inputs through every layer in the network.
+        forward(inputs, layers) {
+            this.numberArray(inputs, "Inputs");
+            this.validateLayers(layers, inputs.length);
+
+            let current = inputs.slice();
+
+            for (const layer of layers) {
+                current = this.layerForward(
+                    current,
+                    layer.weights,
+                    layer.biases,
+                    layer.activation || "none"
+                );
+            }
+
+            return current;
+        }
+
+        // Runs forward propagation and saves the intermediate values
+        // that backpropagation will need later.
+        forwardWithCache(inputs, layers) {
+            this.numberArray(inputs, "Inputs");
+            this.validateLayers(layers, inputs.length);
+
+            const activations = [inputs.slice()];
+            const zValues = [];
+
+            let current = inputs.slice();
+
+            for (const layer of layers) {
+                const layerZ = [];
+                const layerOutputs = [];
+                const activation = layer.activation || "none";
+
+                for (let neuron = 0; neuron < layer.weights.length; neuron++) {
+                    let z = layer.biases[neuron];
+
+                    for (let i = 0; i < current.length; i++) {
+                        z += current[i] * layer.weights[neuron][i];
+                    }
+
+                    layerZ.push(z);
+                    layerOutputs.push(this.activate(z, activation));
                 }
 
-                return this.applyActivation(sum, activation);
+                zValues.push(layerZ);
+                activations.push(layerOutputs);
+                current = layerOutputs;
+            }
+
+            return {
+                predictions: current,
+                activations,
+                zValues
+            };
+        }
+
+        // --------------------------------------------------
+        // LOSS FUNCTIONS
+        // --------------------------------------------------
+
+        // Calculates mean squared error.
+        mse(target, prediction) {
+            this.numberArray(target, "Target");
+            this.numberArray(prediction, "Prediction");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
+            let total = 0;
+
+            for (let i = 0; i < target.length; i++) {
+                const difference = prediction[i] - target[i];
+                total += difference * difference;
+            }
+
+            return total / target.length;
+        }
+
+        // Calculates mean absolute error.
+        mae(target, prediction) {
+            this.numberArray(target, "Target");
+            this.numberArray(prediction, "Prediction");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
+            let total = 0;
+
+            for (let i = 0; i < target.length; i++) {
+                total += Math.abs(prediction[i] - target[i]);
+            }
+
+            return total / target.length;
+        }
+
+        // Calculates the derivative of MSE for each output.
+        mseDerivative(target, prediction) {
+            this.numberArray(target, "Target");
+            this.numberArray(prediction, "Prediction");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
+            return prediction.map((value, i) =>
+                (2 * (value - target[i])) / target.length
+            );
+        }
+
+        // Calculates the derivative of MAE for each output.
+        maeDerivative(target, prediction) {
+            this.numberArray(target, "Target");
+            this.numberArray(prediction, "Prediction");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
+            return prediction.map((value, i) => {
+                const difference = value - target[i];
+
+                if (difference > 0) return 1 / target.length;
+                if (difference < 0) return -1 / target.length;
+
+                return 0;
             });
         }
 
-        calculateLayer(args) {
-            try {
-                const inputs = this.parseNumberArray(args.INPUTS, 'Inputs');
-                const weights = this.parseNumberMatrix(args.WEIGHTS, 'Weights');
-                const biases = this.parseNumberArray(args.BIASES, 'Biases');
+        // --------------------------------------------------
+        // BACKPROPAGATION
+        // --------------------------------------------------
 
-                return JSON.stringify(
-                    this.calculateLayerValues(inputs, weights, biases, args.ACTIVATION)
-                );
-            } catch (error) {
-                return 'ERROR: ' + error.message;
+        // Calculates gradients for all weights and biases.
+        backpropagation(inputs, layers, target) {
+            this.numberArray(target, "Target");
+
+            const cache = this.forwardWithCache(inputs, layers);
+            const predictions = cache.predictions;
+
+            if (target.length !== predictions.length) {
+                throw new Error("Target size must match network output size.");
             }
-        }
 
-        // ================================================
-        // COMPLETE NETWORK
-        // ================================================
+            const layerCount = layers.length;
+            const deltas = new Array(layerCount);
 
-        calculateNetwork(args) {
-            try {
-                let currentInputs = this.parseNumberArray(args.INPUTS, 'Inputs');
-                const layers = this.parseJSON(args.LAYERS, 'Layers');
+            // Calculate the output layer's error.
+            const last = layerCount - 1;
+            deltas[last] = [];
 
-                if (!Array.isArray(layers) || layers.length === 0) {
-                    throw new Error('The network must contain at least one layer.');
+            const outputLayer = layers[last];
+            const outputActivation = outputLayer.activation || "none";
+
+            for (let neuron = 0; neuron < predictions.length; neuron++) {
+                const lossDerivative =
+                    (2 * (predictions[neuron] - target[neuron])) /
+                    predictions.length;
+
+                const derivative = this.activationDerivative(
+                    cache.zValues[last][neuron],
+                    predictions[neuron],
+                    outputActivation
+                );
+
+                deltas[last][neuron] = lossDerivative * derivative;
+            }
+
+            // Work backward through the hidden layers.
+            for (let layerIndex = last - 1; layerIndex >= 0; layerIndex--) {
+                const layer = layers[layerIndex];
+                const nextLayer = layers[layerIndex + 1];
+                const activation = layer.activation || "none";
+
+                deltas[layerIndex] = [];
+
+                for (let neuron = 0; neuron < layer.weights.length; neuron++) {
+                    let error = 0;
+
+                    for (let nextNeuron = 0;
+                        nextNeuron < nextLayer.weights.length;
+                        nextNeuron++) {
+
+                        error += nextLayer.weights[nextNeuron][neuron] *
+                            deltas[layerIndex + 1][nextNeuron];
+                    }
+
+                    const derivative = this.activationDerivative(
+                        cache.zValues[layerIndex][neuron],
+                        cache.activations[layerIndex + 1][neuron],
+                        activation
+                    );
+
+                    deltas[layerIndex][neuron] = error * derivative;
+                }
+            }
+
+            // Calculate the gradient for each weight and bias.
+            const weightGradients = [];
+            const biasGradients = [];
+
+            for (let layerIndex = 0; layerIndex < layerCount; layerIndex++) {
+                const layerWeightGradients = [];
+                const layerBiasGradients = [];
+                const previousOutputs = cache.activations[layerIndex];
+
+                for (let neuron = 0;
+                    neuron < layers[layerIndex].weights.length;
+                    neuron++) {
+
+                    const neuronGradients = [];
+
+                    for (let inputIndex = 0;
+                        inputIndex < previousOutputs.length;
+                        inputIndex++) {
+
+                        neuronGradients.push(
+                            deltas[layerIndex][neuron] *
+                            previousOutputs[inputIndex]
+                        );
+                    }
+
+                    layerWeightGradients.push(neuronGradients);
+                    layerBiasGradients.push(deltas[layerIndex][neuron]);
                 }
 
-                for (let i = 0; i < layers.length; i++) {
-                    const layer = layers[i];
+                weightGradients.push(layerWeightGradients);
+                biasGradients.push(layerBiasGradients);
+            }
 
-                    if (!layer || typeof layer !== 'object' || Array.isArray(layer)) {
-                        throw new Error('Layer ' + (i + 1) + ' is invalid.');
+            return {
+                predictions,
+                loss: this.mse(target, predictions),
+                weightGradients,
+                biasGradients
+            };
+        }
+
+        // --------------------------------------------------
+        // GRADIENT DESCENT AND TRAINING
+        // --------------------------------------------------
+
+        // Makes a separate copy of the network.
+        copyLayers(layers) {
+            return JSON.parse(JSON.stringify(layers));
+        }
+
+        // Trains on one input and target pair.
+        trainOne(inputs, layers, target, learningRate) {
+            if (typeof learningRate !== "number" ||
+                !Number.isFinite(learningRate) ||
+                learningRate < 0) {
+                throw new Error(
+                    "Learning rate must be a finite, nonnegative number."
+                );
+            }
+
+            const result = this.backpropagation(inputs, layers, target);
+            const updatedLayers = this.copyLayers(layers);
+
+            // Move every weight and bias in the direction that reduces loss.
+            for (let layerIndex = 0;
+                layerIndex < updatedLayers.length;
+                layerIndex++) {
+
+                for (let neuron = 0;
+                    neuron < updatedLayers[layerIndex].weights.length;
+                    neuron++) {
+
+                    for (let weightIndex = 0;
+                        weightIndex < updatedLayers[layerIndex].weights[neuron].length;
+                        weightIndex++) {
+
+                        updatedLayers[layerIndex].weights[neuron][weightIndex] -=
+                            learningRate *
+                            result.weightGradients[layerIndex][neuron][weightIndex];
                     }
 
-                    const weights = this.validateNumberMatrix(layer.weights, 'Layer weights');
-                    const biases = this.validateNumberArray(layer.biases, 'Layer biases');
+                    updatedLayers[layerIndex].biases[neuron] -=
+                        learningRate *
+                        result.biasGradients[layerIndex][neuron];
+                }
+            }
 
-                    if (typeof layer.activation !== 'string') {
-                        throw new Error('Layer ' + (i + 1) + ' needs an activation function.');
-                    }
+            // Reject invalid values instead of silently keeping a broken network.
+            this.validateLayers(updatedLayers, inputs.length);
 
-                    currentInputs = this.calculateLayerValues(
-                        currentInputs,
-                        weights,
-                        biases,
-                        layer.activation
+            return {
+                updatedLayers,
+                predictions: result.predictions,
+                loss: result.loss,
+                weightGradients: result.weightGradients,
+                biasGradients: result.biasGradients,
+                learningRate
+            };
+        }
+
+        // Measures average loss across the dataset without training.
+        evaluateDataset(layers, examples) {
+            let totalLoss = 0;
+
+            for (const example of examples) {
+                const prediction = this.forward(example.inputs, layers);
+                totalLoss += this.mse(example.target, prediction);
+            }
+
+            return totalLoss / examples.length;
+        }
+
+        // Checks the training examples before training begins.
+        validateDataset(layers, examples) {
+            if (!Array.isArray(examples) || examples.length === 0) {
+                throw new Error("Examples must be a non-empty array.");
+            }
+
+            for (let i = 0; i < examples.length; i++) {
+                const example = examples[i];
+
+                if (!example || typeof example !== "object") {
+                    throw new Error("Example " + i + " is invalid.");
+                }
+
+                this.numberArray(
+                    example.inputs,
+                    "Example " + i + " inputs"
+                );
+
+                this.numberArray(
+                    example.target,
+                    "Example " + i + " target"
+                );
+
+                const prediction = this.forward(example.inputs, layers);
+
+                if (prediction.length !== example.target.length) {
+                    throw new Error(
+                        "Example " + i +
+                        " target size does not match the network output."
                     );
                 }
-
-                return JSON.stringify(currentInputs);
-            } catch (error) {
-                return 'ERROR: ' + error.message;
             }
         }
 
-        // ================================================
-        // LOSS FUNCTIONS
-        // ================================================
-
-        prepareLossVectors(targetRaw, predictionRaw) {
-            const target = this.parseNumberArray(targetRaw, 'Target');
-            const prediction = this.parseNumberArray(predictionRaw, 'Prediction');
-
-            if (target.length !== prediction.length) {
-                throw new Error('Target and prediction must contain the same number of values.');
+        // Trains through a dataset for several epochs.
+        // An epoch is one complete pass through all examples.
+        trainOnDataset(layers, examples, epochs, learningRate) {
+            if (!Number.isInteger(epochs) || epochs < 1 || epochs > 10000) {
+                throw new Error(
+                    "Epochs must be a whole number from 1 to 10000."
+                );
             }
 
-            return { target, prediction };
-        }
-
-        calculateMSE(args) {
-            try {
-                const vectors = this.prepareLossVectors(args.TARGET, args.PREDICTION);
-                let total = 0;
-
-                for (let i = 0; i < vectors.target.length; i++) {
-                    const difference = vectors.target[i] - vectors.prediction[i];
-                    total += difference * difference;
-                }
-
-                const result = total / vectors.target.length;
-
-                if (!Number.isFinite(result)) {
-                    throw new Error('MSE calculation produced a non-finite result.');
-                }
-
-                return result;
-            } catch (error) {
-                return 'ERROR: ' + error.message;
+            if (typeof learningRate !== "number" ||
+                !Number.isFinite(learningRate) ||
+                learningRate < 0) {
+                throw new Error(
+                    "Learning rate must be a finite, nonnegative number."
+                );
             }
-        }
 
-        calculateMAE(args) {
-            try {
-                const vectors = this.prepareLossVectors(args.TARGET, args.PREDICTION);
-                let total = 0;
-
-                for (let i = 0; i < vectors.target.length; i++) {
-                    total += Math.abs(vectors.target[i] - vectors.prediction[i]);
-                }
-
-                const result = total / vectors.target.length;
-
-                if (!Number.isFinite(result)) {
-                    throw new Error('MAE calculation produced a non-finite result.');
-                }
-
-                return result;
-            } catch (error) {
-                return 'ERROR: ' + error.message;
+            if (!Array.isArray(examples) || examples.length === 0) {
+                throw new Error("Examples must be a non-empty array.");
             }
-        }
 
-        // ================================================
-        // LOSS DERIVATIVES
-        // ================================================
+            // Train a copy. The supplied original layers are not modified.
+            let currentLayers = this.copyLayers(layers);
 
-        calculateMSEDerivative(args) {
-            try {
-                const vectors = this.prepareLossVectors(args.TARGET, args.PREDICTION);
-                const count = vectors.target.length;
+            // Validate every example before starting.
+            this.validateDataset(currentLayers, examples);
 
-                const derivatives = vectors.target.map((target, i) =>
-                    2 * (vectors.prediction[i] - target) / count
+            const initialLoss = this.evaluateDataset(
+                currentLayers,
+                examples
+            );
+
+            const lossHistory = [];
+
+            // Repeat the complete dataset for each epoch.
+            for (let epoch = 0; epoch < epochs; epoch++) {
+                // Update the network once for every example.
+                for (const example of examples) {
+                    const result = this.trainOne(
+                        example.inputs,
+                        currentLayers,
+                        example.target,
+                        learningRate
+                    );
+
+                    currentLayers = result.updatedLayers;
+                }
+
+                // Measure loss after all updates in this epoch.
+                const epochLoss = this.evaluateDataset(
+                    currentLayers,
+                    examples
                 );
 
-                if (!derivatives.every(Number.isFinite)) {
-                    throw new Error('MSE derivative produced a non-finite result.');
+                if (!Number.isFinite(epochLoss)) {
+                    throw new Error("Training produced an invalid loss.");
                 }
 
-                return JSON.stringify(derivatives);
-            } catch (error) {
-                return 'ERROR: ' + error.message;
+                lossHistory.push(epochLoss);
             }
+
+            return {
+                trainedLayers: currentLayers,
+                epochs,
+                learningRate,
+                examplesTrained: examples.length * epochs,
+                initialLoss,
+                finalLoss: lossHistory[lossHistory.length - 1],
+                lossHistory
+            };
         }
 
-        calculateMAEDerivative(args) {
+        // --------------------------------------------------
+        // RESULT AND ERROR HANDLING
+        // --------------------------------------------------
+
+        // Gives Scratch JSON text, including useful errors if something fails.
+        report(callback) {
             try {
-                const vectors = this.prepareLossVectors(args.TARGET, args.PREDICTION);
-                const count = vectors.target.length;
-
-                const derivatives = vectors.target.map((target, i) => {
-                    if (vectors.prediction[i] > target) return 1 / count;
-                    if (vectors.prediction[i] < target) return -1 / count;
-                    return 0;
-                });
-
-                return JSON.stringify(derivatives);
+                return JSON.stringify(callback());
             } catch (error) {
-                return 'ERROR: ' + error.message;
-            }
-        }
-
-        // ================================================
-        // BACKPROPAGATION - VERSION 0.5C
-        // ================================================
-
-        calculateBackpropagation(args) {
-            try {
-                const startingInputs = this.parseNumberArray(args.INPUTS, 'Inputs');
-                const target = this.parseNumberArray(args.TARGET, 'Target');
-                const layers = this.parseJSON(args.LAYERS, 'Layers');
-
-                if (!Array.isArray(layers) || layers.length === 0) {
-                    throw new Error('The network must contain at least one layer.');
-                }
-
-                const cache = [];
-                let currentInputs = startingInputs;
-
-                // FORWARD PASS
-                for (let layerIndex = 0; layerIndex < layers.length; layerIndex++) {
-                    const layer = layers[layerIndex];
-
-                    if (!layer || typeof layer !== 'object' || Array.isArray(layer)) {
-                        throw new Error('Layer ' + (layerIndex + 1) + ' is invalid.');
-                    }
-
-                    const weights = this.validateNumberMatrix(layer.weights, 'Layer weights');
-                    const biases = this.validateNumberArray(layer.biases, 'Layer biases');
-
-                    if (biases.length !== weights.length) {
-                        throw new Error('There must be one bias for every neuron.');
-                    }
-
-                    if (typeof layer.activation !== 'string') {
-                        throw new Error('Layer needs an activation function.');
-                    }
-
-                    const layerInputs = currentInputs.slice();
-                    const zValues = [];
-                    const activations = [];
-
-                    for (let neuron = 0; neuron < weights.length; neuron++) {
-                        if (weights[neuron].length !== layerInputs.length) {
-                            throw new Error('Incorrect number of weights in layer ' + (layerIndex + 1) + '.');
-                        }
-
-                        let z = biases[neuron];
-
-                        for (let j = 0; j < layerInputs.length; j++) {
-                            z += layerInputs[j] * weights[neuron][j];
-                        }
-
-                        if (!Number.isFinite(z)) {
-                            throw new Error('Forward pass produced a non-finite value.');
-                        }
-
-                        const activation = this.applyActivation(z, layer.activation);
-
-                        if (!Number.isFinite(activation)) {
-                            throw new Error('Activation produced a non-finite value.');
-                        }
-
-                        zValues.push(z);
-                        activations.push(activation);
-                    }
-
-                    cache.push({
-                        inputs: layerInputs,
-                        weights: weights,
-                        zValues: zValues,
-                        activations: activations,
-                        activation: layer.activation
-                    });
-
-                    currentInputs = activations;
-                }
-
-                // CHECK OUTPUT
-                const predictions = currentInputs;
-
-                if (predictions.length !== target.length) {
-                    throw new Error('Network output and target must have the same number of values.');
-                }
-
-                // CALCULATE MSE
-                let totalSquaredError = 0;
-
-                for (let i = 0; i < target.length; i++) {
-                    const difference = predictions[i] - target[i];
-                    totalSquaredError += difference * difference;
-                }
-
-                const loss = totalSquaredError / target.length;
-
-                if (!Number.isFinite(loss)) {
-                    throw new Error('Loss calculation produced a non-finite result.');
-                }
-
-                // DERIVATIVE OF MSE
-                let gradients = predictions.map((prediction, i) =>
-                    2 * (prediction - target[i]) / predictions.length
-                );
-
-                const weightGradients = new Array(cache.length);
-                const biasGradients = new Array(cache.length);
-
-                // BACKWARD PASS
-                for (let layerIndex = cache.length - 1; layerIndex >= 0; layerIndex--) {
-                    const layer = cache[layerIndex];
-
-                    const layerWeightGradients = [];
-                    const layerBiasGradients = [];
-
-                    const previousGradients = new Array(layer.inputs.length).fill(0);
-
-                    for (let neuron = 0; neuron < layer.weights.length; neuron++) {
-                        const derivative = this.activationDerivative(
-                            layer.zValues[neuron],
-                            layer.activations[neuron],
-                            layer.activation
-                        );
-
-                        const delta = gradients[neuron] * derivative;
-
-                        if (!Number.isFinite(delta)) {
-                            throw new Error('Backpropagation produced a non-finite error signal.');
-                        }
-
-                        const neuronWeightGradients = [];
-
-                        for (let inputIndex = 0; inputIndex < layer.inputs.length; inputIndex++) {
-                            const weightGradient = delta * layer.inputs[inputIndex];
-
-                            if (!Number.isFinite(weightGradient)) {
-                                throw new Error('Weight gradient is non-finite.');
-                            }
-
-                            neuronWeightGradients.push(weightGradient);
-
-                            previousGradients[inputIndex] +=
-                                delta * layer.weights[neuron][inputIndex];
-                        }
-
-                        layerWeightGradients.push(neuronWeightGradients);
-                        layerBiasGradients.push(delta);
-                    }
-
-                    weightGradients[layerIndex] = layerWeightGradients;
-                    biasGradients[layerIndex] = layerBiasGradients;
-
-                    if (layerIndex > 0) {
-                        const previousLayer = cache[layerIndex - 1];
-                        const nextGradients = [];
-
-                        for (let neuron = 0; neuron < previousLayer.activations.length; neuron++) {
-                            const derivative = this.activationDerivative(
-                                previousLayer.zValues[neuron],
-                                previousLayer.activations[neuron],
-                                previousLayer.activation
-                            );
-
-                            nextGradients.push(previousGradients[neuron] * derivative);
-                        }
-
-                        gradients = nextGradients;
-                    }
-                }
-
                 return JSON.stringify({
-                    predictions: predictions,
-                    loss: loss,
-                    weightGradients: weightGradients,
-                    biasGradients: biasGradients
+                    error: error.message || "An unknown error occurred."
                 });
-
-            } catch (error) {
-                return 'ERROR: ' + error.message;
             }
         }
 
-        // ================================================
-        // GRADIENT DESCENT - VERSION 0.5D
-        // ================================================
+        // --------------------------------------------------
+        // SCRATCH BLOCK FUNCTIONS
+        // --------------------------------------------------
 
+        // Basic neuron calculation.
+        calculateNeuron(args) {
+            const x1 = Number(args.X1);
+            const x2 = Number(args.X2);
+            const w1 = Number(args.W1);
+            const w2 = Number(args.W2);
+            const bias = Number(args.BIAS);
+
+            return x1 * w1 + x2 * w2 + bias;
+        }
+
+        // ReLU activation block.
+        relu(args) {
+            return Math.max(0, Number(args.X));
+        }
+
+        // Sigmoid activation block.
+        sigmoid(args) {
+            const x = Number(args.X);
+
+            if (x >= 0) {
+                return 1 / (1 + Math.exp(-x));
+            }
+
+            const exp = Math.exp(x);
+            return exp / (1 + exp);
+        }
+
+        // Tanh activation block.
+        tanh(args) {
+            return Math.tanh(Number(args.X));
+        }
+
+        // Calculates one layer.
+        calculateLayer(args) {
+            return this.report(() => {
+                const inputs = this.numberArray(
+                    this.parseJSON(args.INPUTS, "Inputs"),
+                    "Inputs"
+                );
+
+                const weights = this.parseJSON(
+                    args.WEIGHTS,
+                    "Weights"
+                );
+
+                const biases = this.parseJSON(
+                    args.BIASES,
+                    "Biases"
+                );
+
+                return this.layerForward(
+                    inputs,
+                    weights,
+                    biases,
+                    args.ACTIVATION
+                );
+            });
+        }
+
+        // Calculates a complete network.
+        calculateNetwork(args) {
+            return this.report(() => {
+                const inputs = this.parseJSON(
+                    args.INPUTS,
+                    "Inputs"
+                );
+
+                const layers = this.parseJSON(
+                    args.LAYERS,
+                    "Layers"
+                );
+
+                return this.forward(inputs, layers);
+            });
+        }
+
+        // Calculates MSE.
+        calculateMSE(args) {
+            return this.report(() => {
+                const target = this.parseJSON(
+                    args.TARGET,
+                    "Target"
+                );
+
+                const prediction = this.parseJSON(
+                    args.PREDICTION,
+                    "Prediction"
+                );
+
+                return this.mse(target, prediction);
+            });
+        }
+
+        // Calculates MAE.
+        calculateMAE(args) {
+            return this.report(() => {
+                const target = this.parseJSON(
+                    args.TARGET,
+                    "Target"
+                );
+
+                const prediction = this.parseJSON(
+                    args.PREDICTION,
+                    "Prediction"
+                );
+
+                return this.mae(target, prediction);
+            });
+        }
+
+        // Calculates the MSE derivative.
+        calculateMSEDerivative(args) {
+            return this.report(() => {
+                const target = this.parseJSON(
+                    args.TARGET,
+                    "Target"
+                );
+
+                const prediction = this.parseJSON(
+                    args.PREDICTION,
+                    "Prediction"
+                );
+
+                return this.mseDerivative(target, prediction);
+            });
+        }
+
+        // Calculates the MAE derivative.
+        calculateMAEDerivative(args) {
+            return this.report(() => {
+                const target = this.parseJSON(
+                    args.TARGET,
+                    "Target"
+                );
+
+                const prediction = this.parseJSON(
+                    args.PREDICTION,
+                    "Prediction"
+                );
+
+                return this.maeDerivative(target, prediction);
+            });
+        }
+
+        // Calculates gradients using backpropagation.
+        calculateBackpropagation(args) {
+            return this.report(() => {
+                const inputs = this.parseJSON(
+                    args.INPUTS,
+                    "Inputs"
+                );
+
+                const layers = this.parseJSON(
+                    args.LAYERS,
+                    "Layers"
+                );
+
+                const target = this.parseJSON(
+                    args.TARGET,
+                    "Target"
+                );
+
+                return this.backpropagation(
+                    inputs,
+                    layers,
+                    target
+                );
+            });
+        }
+
+        // Trains the network on one example.
         trainNetwork(args) {
-            try {
-                // Read the learning rate.
+            return this.report(() => {
+                const inputs = this.parseJSON(
+                    args.INPUTS,
+                    "Inputs"
+                );
+
+                const layers = this.parseJSON(
+                    args.LAYERS,
+                    "Layers"
+                );
+
+                const target = this.parseJSON(
+                    args.TARGET,
+                    "Target"
+                );
+
                 const learningRate = Number(args.RATE);
 
-                if (!Number.isFinite(learningRate) || learningRate < 0) {
-                    throw new Error('Learning rate must be a finite, nonnegative number.');
-                }
+                return this.trainOne(
+                    inputs,
+                    layers,
+                    target,
+                    learningRate
+                );
+            });
+        }
 
-                // Calculate gradients using our existing
-                // backpropagation function.
-                const backpropResult = this.calculateBackpropagation({
-                    INPUTS: args.INPUTS,
-                    LAYERS: args.LAYERS,
-                    TARGET: args.TARGET
-                });
-
-                // Backpropagation returns an error as text
-                // if something is wrong.
-                if (typeof backpropResult !== 'string' ||
-                    backpropResult.startsWith('ERROR:')) {
-                    return backpropResult;
-                }
-
-                const results = JSON.parse(backpropResult);
-
-                // Read the original network.
-                const originalLayers = this.parseJSON(args.LAYERS, 'Layers');
-
-                // Make a separate copy.
-                // This prevents us from changing the
-                // original JSON data.
-                const updatedLayers = JSON.parse(
-                    JSON.stringify(originalLayers)
+        // Trains the network on multiple examples and epochs.
+        trainDataset(args) {
+            return this.report(() => {
+                const layers = this.parseJSON(
+                    args.LAYERS,
+                    "Layers"
                 );
 
-                // Get the gradients.
-                const weightGradients = results.weightGradients;
-                const biasGradients = results.biasGradients;
+                const examples = this.parseJSON(
+                    args.EXAMPLES,
+                    "Examples"
+                );
 
-                // Check that all layer counts match.
-                if (
-                    updatedLayers.length !== weightGradients.length ||
-                    updatedLayers.length !== biasGradients.length
-                ) {
-                    throw new Error('Gradient and layer counts do not match.');
-                }
+                const epochs = Number(args.EPOCHS);
+                const learningRate = Number(args.RATE);
 
-                // UPDATE EVERY LAYER
-                for (let layerIndex = 0; layerIndex < updatedLayers.length; layerIndex++) {
-                    const layer = updatedLayers[layerIndex];
-
-                    if (
-                        !Array.isArray(layer.weights) ||
-                        !Array.isArray(layer.biases) ||
-                        layer.weights.length !== weightGradients[layerIndex].length ||
-                        layer.biases.length !== biasGradients[layerIndex].length
-                    ) {
-                        throw new Error('Gradient dimensions do not match layer ' + (layerIndex + 1) + '.');
-                    }
-
-                    // UPDATE EVERY WEIGHT
-                    for (let neuron = 0; neuron < layer.weights.length; neuron++) {
-                        if (
-                            layer.weights[neuron].length !==
-                            weightGradients[layerIndex][neuron].length
-                        ) {
-                            throw new Error('Weight gradient dimensions are incorrect.');
-                        }
-
-                        for (let inputIndex = 0;
-                            inputIndex < layer.weights[neuron].length;
-                            inputIndex++
-                        ) {
-                            // Gradient descent formula:
-                            //
-                            // new weight =
-                            // old weight - learning rate * gradient
-
-                            const oldWeight = layer.weights[neuron][inputIndex];
-                            const gradient = weightGradients[layerIndex][neuron][inputIndex];
-
-                            const newWeight =
-                                oldWeight - learningRate * gradient;
-
-                            if (!Number.isFinite(newWeight)) {
-                                throw new Error('Updated weight is non-finite.');
-                            }
-
-                            layer.weights[neuron][inputIndex] = newWeight;
-                        }
-                    }
-
-                    // UPDATE EVERY BIAS
-                    for (let neuron = 0; neuron < layer.biases.length; neuron++) {
-                        // Biases use the exact same formula.
-                        const newBias =
-                            layer.biases[neuron] -
-                            learningRate * biasGradients[layerIndex][neuron];
-
-                        if (!Number.isFinite(newBias)) {
-                            throw new Error('Updated bias is non-finite.');
-                        }
-
-                        layer.biases[neuron] = newBias;
-                    }
-                }
-
-                // Return the new network and information
-                // about the training step.
-                return JSON.stringify({
-                    updatedLayers: updatedLayers,
-                    predictions: results.predictions,
-                    loss: results.loss,
-                    weightGradients: weightGradients,
-                    biasGradients: biasGradients,
-                    learningRate: learningRate
-                });
-
-            } catch (error) {
-                return 'ERROR: ' + error.message;
-            }
+                return this.trainOnDataset(
+                    layers,
+                    examples,
+                    epochs,
+                    learningRate
+                );
+            });
         }
     }
 
-    // Register our extension.
     Scratch.extensions.register(new MyAI());
-
 })(Scratch);
