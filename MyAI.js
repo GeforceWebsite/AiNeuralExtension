@@ -17,40 +17,40 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate neuron x1 [X1] x2 [X2] w1 [W1] w2 [W2] bias [BIAS]",
                         arguments: {
-                            X1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
-                            X2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
-                            W1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
-                            W2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
-                            BIAS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }
+                            X1: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            X2: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            W1: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            W2: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            BIAS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
                         }
                     },
                     {
                         opcode: "relu",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "ReLU [X]",
-                        arguments: { X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 } }
+                        arguments: {X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
                     },
                     {
                         opcode: "sigmoid",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "sigmoid [X]",
-                        arguments: { X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 } }
+                        arguments: {X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
                     },
                     {
                         opcode: "tanh",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "tanh [X]",
-                        arguments: { X: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 } }
+                        arguments: {X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
                     },
                     {
                         opcode: "calculateLayer",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate layer inputs [INPUTS] weights [WEIGHTS] biases [BIASES] activation [ACTIVATION]",
                         arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1,2]" },
-                            WEIGHTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[[1,1]]" },
-                            BIASES: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" },
-                            ACTIVATION: { type: Scratch.ArgumentType.STRING, defaultValue: "relu" }
+                            INPUTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[1,2]"},
+                            WEIGHTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[[1,1]]"},
+                            BIASES: {type: Scratch.ArgumentType.STRING, defaultValue: "[0]"},
+                            ACTIVATION: {type: Scratch.ArgumentType.STRING, defaultValue: "relu"}
                         }
                     },
                     {
@@ -58,8 +58,8 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate network inputs [INPUTS] layers [LAYERS]",
                         arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1,2]" },
-                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" }
+                            INPUTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[1,2]"},
+                            LAYERS: {type: Scratch.ArgumentType.STRING, defaultValue: "[]"}
                         }
                     },
                     {
@@ -67,8 +67,8 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate MSE target [TARGET] prediction [PREDICTION]",
                         arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                            TARGET: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            PREDICTION: {type: Scratch.ArgumentType.STRING, defaultValue: "[0]"}
                         }
                     },
                     {
@@ -76,8 +76,8 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate MAE target [TARGET] prediction [PREDICTION]",
                         arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                            TARGET: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            PREDICTION: {type: Scratch.ArgumentType.STRING, defaultValue: "[0]"}
                         }
                     },
                     {
@@ -85,8 +85,8 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate MSE derivative target [TARGET] prediction [PREDICTION]",
                         arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                            TARGET: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            PREDICTION: {type: Scratch.ArgumentType.STRING, defaultValue: "[0]"}
                         }
                     },
                     {
@@ -94,8 +94,8 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate MAE derivative target [TARGET] prediction [PREDICTION]",
                         arguments: {
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            PREDICTION: { type: Scratch.ArgumentType.STRING, defaultValue: "[0]" }
+                            TARGET: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            PREDICTION: {type: Scratch.ArgumentType.STRING, defaultValue: "[0]"}
                         }
                     },
                     {
@@ -103,9 +103,9 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "calculate backpropagation inputs [INPUTS] layers [LAYERS] target [TARGET]",
                         arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" },
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" }
+                            INPUTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            LAYERS: {type: Scratch.ArgumentType.STRING, defaultValue: "[]"},
+                            TARGET: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"}
                         }
                     },
                     {
@@ -113,10 +113,10 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "train network inputs [INPUTS] layers [LAYERS] target [TARGET] learning rate [RATE]",
                         arguments: {
-                            INPUTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" },
-                            TARGET: { type: Scratch.ArgumentType.STRING, defaultValue: "[1]" },
-                            RATE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01 }
+                            INPUTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            LAYERS: {type: Scratch.ArgumentType.STRING, defaultValue: "[]"},
+                            TARGET: {type: Scratch.ArgumentType.STRING, defaultValue: "[1]"},
+                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01}
                         }
                     },
                     {
@@ -124,33 +124,43 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "train dataset layers [LAYERS] examples [EXAMPLES] epochs [EPOCHS] learning rate [RATE]",
                         arguments: {
-                            LAYERS: { type: Scratch.ArgumentType.STRING, defaultValue: "[]" },
-                            EXAMPLES: { type: Scratch.ArgumentType.STRING, defaultValue: '[{"inputs":[1],"target":[2]}]' },
-                            EPOCHS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 },
-                            RATE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01 }
+                            LAYERS: {type: Scratch.ArgumentType.STRING, defaultValue: "[]"},
+                            EXAMPLES: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '[{"inputs":[1],"target":[2]}]'
+                            },
+                            EPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 10},
+                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01}
                         }
                     },
 
-                    // Text and vocabulary blocks from Version 0.6A.
+                    // Text and vocabulary blocks from 0.6A.
                     {
                         opcode: "tokenizeText",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "tokenize text [TEXT]",
-                        arguments: { TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "Hello, how are you?" } }
+                        arguments: {
+                            TEXT: {type: Scratch.ArgumentType.STRING, defaultValue: "Hello, how are you?"}
+                        }
                     },
                     {
                         opcode: "createVocabulary",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "create vocabulary from text [TEXT]",
-                        arguments: { TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "Hello, how are you?" } }
+                        arguments: {
+                            TEXT: {type: Scratch.ArgumentType.STRING, defaultValue: "Hello, how are you?"}
+                        }
                     },
                     {
                         opcode: "addToVocabulary",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "add text [TEXT] to vocabulary [VOCAB]",
                         arguments: {
-                            TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "I am learning." },
-                            VOCAB: { type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}' }
+                            TEXT: {type: Scratch.ArgumentType.STRING, defaultValue: "I am learning."},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            }
                         }
                     },
                     {
@@ -158,8 +168,11 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "encode text [TEXT] with vocabulary [VOCAB]",
                         arguments: {
-                            TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "Hello, how are you?" },
-                            VOCAB: { type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello",",","how","are","you","?"]}' }
+                            TEXT: {type: Scratch.ArgumentType.STRING, defaultValue: "Hello, how are you?"},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello",",","how","are","you","?"]}'
+                            }
                         }
                     },
                     {
@@ -167,26 +180,37 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "decode tokens [TOKENS] with vocabulary [VOCAB]",
                         arguments: {
-                            TOKENS: { type: Scratch.ArgumentType.STRING, defaultValue: "[2,4,5,6,7,8,9,3]" },
-                            VOCAB: { type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello",",","how","are","you","?"]}' }
+                            TOKENS: {type: Scratch.ArgumentType.STRING, defaultValue: "[2,4,5,6,7,8,9,3]"},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello",",","how","are","you","?"]}'
+                            }
                         }
                     },
                     {
                         opcode: "vocabularySize",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "vocabulary size [VOCAB]",
-                        arguments: { VOCAB: { type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}' } }
+                        arguments: {
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            }
+                        }
                     },
 
-                    // New trainable embedding blocks in Version 0.6B.
+                    // Embedding blocks from 0.6B.
                     {
                         opcode: "createEmbeddings",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "create embeddings vocabulary [VOCAB] dimensions [DIMENSIONS] seed [SEED]",
                         arguments: {
-                            VOCAB: { type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"]}' },
-                            DIMENSIONS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 8 },
-                            SEED: { type: Scratch.ArgumentType.NUMBER, defaultValue: 42 }
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"]}'
+                            },
+                            DIMENSIONS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 8},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 42}
                         }
                     },
                     {
@@ -194,9 +218,15 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "extend embedding table [EMBEDDINGS] to vocabulary [VOCAB] seed [SEED]",
                         arguments: {
-                            EMBEDDINGS: { type: Scratch.ArgumentType.STRING, defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}' },
-                            VOCAB: { type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world","new"]}' },
-                            SEED: { type: Scratch.ArgumentType.NUMBER, defaultValue: 42 }
+                            EMBEDDINGS: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}'
+                            },
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world","new"]}'
+                            },
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 42}
                         }
                     },
                     {
@@ -204,8 +234,11 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "look up embeddings token IDs [TOKENS] table [EMBEDDINGS]",
                         arguments: {
-                            TOKENS: { type: Scratch.ArgumentType.STRING, defaultValue: "[4,5]" },
-                            EMBEDDINGS: { type: Scratch.ArgumentType.STRING, defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}' }
+                            TOKENS: {type: Scratch.ArgumentType.STRING, defaultValue: "[4,5]"},
+                            EMBEDDINGS: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}'
+                            }
                         }
                     },
                     {
@@ -213,8 +246,11 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "average embeddings token IDs [TOKENS] table [EMBEDDINGS]",
                         arguments: {
-                            TOKENS: { type: Scratch.ArgumentType.STRING, defaultValue: "[4,5]" },
-                            EMBEDDINGS: { type: Scratch.ArgumentType.STRING, defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}' }
+                            TOKENS: {type: Scratch.ArgumentType.STRING, defaultValue: "[4,5]"},
+                            EMBEDDINGS: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}'
+                            }
                         }
                     },
                     {
@@ -222,19 +258,72 @@
                         blockType: Scratch.BlockType.REPORTER,
                         text: "update embedding table [EMBEDDINGS] token IDs [TOKENS] gradients [GRADIENTS] learning rate [RATE]",
                         arguments: {
-                            EMBEDDINGS: { type: Scratch.ArgumentType.STRING, defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}' },
-                            TOKENS: { type: Scratch.ArgumentType.STRING, defaultValue: "[4]" },
-                            GRADIENTS: { type: Scratch.ArgumentType.STRING, defaultValue: "[[0.5,-0.5]]" },
-                            RATE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0.1 }
+                            EMBEDDINGS: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"vocabularySize":6,"dimensions":2,"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"],"values":[[0,0],[0,0],[0,0],[0,0],[0.1,0.2],[0.3,0.4]]}'
+                            },
+                            TOKENS: {type: Scratch.ArgumentType.STRING, defaultValue: "[4]"},
+                            GRADIENTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[[0.5,-0.5]]"},
+                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.1}
+                        }
+                    },
+
+                    // New recurrent language-model blocks from 0.6C.
+                    {
+                        opcode: "createSequenceModel",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "create sequence model vocabulary [VOCAB] embeddings [EMBEDDINGS] hidden size [HIDDEN] seed [SEED]",
+                        arguments: {
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>","hello","world"]}'
+                            },
+                            EMBEDDINGS: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            HIDDEN: {type: Scratch.ArgumentType.NUMBER, defaultValue: 16},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 42}
+                        }
+                    },
+                    {
+                        opcode: "runSequence",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "run sequence token IDs [TOKENS] model [MODEL]",
+                        arguments: {
+                            TOKENS: {type: Scratch.ArgumentType.STRING, defaultValue: "[2,4]"},
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
+                        }
+                    },
+                    {
+                        opcode: "predictNextToken",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "predict next token after IDs [TOKENS] model [MODEL]",
+                        arguments: {
+                            TOKENS: {type: Scratch.ArgumentType.STRING, defaultValue: "[2,4]"},
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
+                        }
+                    },
+                    {
+                        opcode: "getModelEmbeddings",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "get embeddings from model [MODEL]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
+                        }
+                    },
+                    {
+                        opcode: "sequenceModelInfo",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "sequence model information [MODEL]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
                         }
                     }
                 ]
             };
         }
 
-        // --------------------------------------------------
-        // GENERAL HELPERS
-        // --------------------------------------------------
+        // ==================================================
+        // COMMON HELPERS
+        // ==================================================
 
         parseJSON(value, name) {
             try {
@@ -248,11 +337,13 @@
             if (!Array.isArray(value) || value.length === 0) {
                 throw new Error(name + " must be a non-empty number array.");
             }
+
             for (const number of value) {
                 if (typeof number !== "number" || !Number.isFinite(number)) {
                     throw new Error(name + " must contain only finite numbers.");
                 }
             }
+
             return value;
         }
 
@@ -264,42 +355,70 @@
             try {
                 return JSON.stringify(callback());
             } catch (error) {
-                return JSON.stringify({ error: error.message || "An unknown error occurred." });
+                return JSON.stringify({
+                    error: error.message || "An unknown error occurred."
+                });
             }
         }
 
-        // --------------------------------------------------
-        // ACTIVATION FUNCTIONS
-        // --------------------------------------------------
+        // Repeatable random numbers make experiments reproducible.
+        seededRandom(seed) {
+            let state = Math.trunc(seed) >>> 0;
+
+            return function () {
+                state = (state + 0x6D2B79F5) >>> 0;
+                let value = state;
+                value = Math.imul(value ^ (value >>> 15), value | 1);
+                value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+                return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+            };
+        }
+
+        // ==================================================
+        // ACTIVATION FUNCTIONS AND DENSE NETWORK
+        // ==================================================
 
         activate(value, activation) {
             switch (activation || "none") {
-                case "relu": return Math.max(0, value);
+                case "relu":
+                    return Math.max(0, value);
+
                 case "sigmoid":
                     if (value >= 0) return 1 / (1 + Math.exp(-value));
                     const exp = Math.exp(value);
                     return exp / (1 + exp);
-                case "tanh": return Math.tanh(value);
+
+                case "tanh":
+                    return Math.tanh(value);
+
                 case "none":
-                case "linear": return value;
-                default: throw new Error("Unknown activation: " + activation);
+                case "linear":
+                    return value;
+
+                default:
+                    throw new Error("Unknown activation: " + activation);
             }
         }
 
         activationDerivative(z, output, activation) {
             switch (activation || "none") {
-                case "relu": return z > 0 ? 1 : 0;
-                case "sigmoid": return output * (1 - output);
-                case "tanh": return 1 - output * output;
+                case "relu":
+                    return z > 0 ? 1 : 0;
+
+                case "sigmoid":
+                    return output * (1 - output);
+
+                case "tanh":
+                    return 1 - output * output;
+
                 case "none":
-                case "linear": return 1;
-                default: throw new Error("Unknown activation: " + activation);
+                case "linear":
+                    return 1;
+
+                default:
+                    throw new Error("Unknown activation: " + activation);
             }
         }
-
-        // --------------------------------------------------
-        // NETWORK VALIDATION
-        // --------------------------------------------------
 
         validateLayers(layers, inputCount) {
             if (!Array.isArray(layers) || layers.length === 0) {
@@ -310,78 +429,106 @@
 
             for (let layerIndex = 0; layerIndex < layers.length; layerIndex++) {
                 const layer = layers[layerIndex];
+
                 if (!layer || typeof layer !== "object") {
                     throw new Error("Layer " + layerIndex + " is invalid.");
                 }
+
                 if (!Array.isArray(layer.weights) || layer.weights.length === 0) {
                     throw new Error("Layer " + layerIndex + " needs weights.");
                 }
-                if (!Array.isArray(layer.biases) || layer.biases.length !== layer.weights.length) {
-                    throw new Error("Layer " + layerIndex + " has an incorrect number of biases.");
+
+                if (!Array.isArray(layer.biases) ||
+                    layer.biases.length !== layer.weights.length) {
+                    throw new Error("Layer " + layerIndex +
+                        " has an incorrect number of biases.");
                 }
 
                 const activation = layer.activation || "none";
+
                 if (!["none", "linear", "relu", "sigmoid", "tanh"].includes(activation)) {
                     throw new Error("Unsupported activation: " + activation);
                 }
 
                 for (let neuron = 0; neuron < layer.weights.length; neuron++) {
                     const weights = layer.weights[neuron];
+
                     if (!Array.isArray(weights) || weights.length !== expectedInputs) {
-                        throw new Error("Layer " + layerIndex + " neuron " + neuron + " has the wrong number of weights.");
+                        throw new Error("Layer " + layerIndex +
+                            " neuron " + neuron + " has the wrong number of weights.");
                     }
+
                     for (const weight of weights) {
                         if (typeof weight !== "number" || !Number.isFinite(weight)) {
                             throw new Error("Weights must be finite numbers.");
                         }
                     }
-                    if (typeof layer.biases[neuron] !== "number" || !Number.isFinite(layer.biases[neuron])) {
+
+                    if (typeof layer.biases[neuron] !== "number" ||
+                        !Number.isFinite(layer.biases[neuron])) {
                         throw new Error("Biases must be finite numbers.");
                     }
                 }
+
                 expectedInputs = layer.weights.length;
             }
+
             return true;
         }
 
-        // --------------------------------------------------
-        // FORWARD PROPAGATION
-        // --------------------------------------------------
-
         layerForward(inputs, weights, biases, activation) {
             this.numberArray(inputs, "Inputs");
+
             if (!Array.isArray(weights) || weights.length === 0) {
                 throw new Error("Weights must be a non-empty array.");
             }
+
             if (!Array.isArray(biases) || biases.length !== weights.length) {
                 throw new Error("Bias count must match neuron count.");
             }
 
             const outputs = [];
+
             for (let neuron = 0; neuron < weights.length; neuron++) {
-                if (!Array.isArray(weights[neuron]) || weights[neuron].length !== inputs.length) {
+                if (!Array.isArray(weights[neuron]) ||
+                    weights[neuron].length !== inputs.length) {
                     throw new Error("The number of weights must match the inputs.");
                 }
+
                 let z = biases[neuron];
-                for (let i = 0; i < inputs.length; i++) z += inputs[i] * weights[neuron][i];
+
+                for (let i = 0; i < inputs.length; i++) {
+                    z += inputs[i] * weights[neuron][i];
+                }
+
                 outputs.push(this.activate(z, activation));
             }
+
             return outputs;
         }
 
         forward(inputs, layers) {
             this.numberArray(inputs, "Inputs");
             this.validateLayers(layers, inputs.length);
+
             let current = inputs.slice();
+
             for (const layer of layers) {
-                current = this.layerForward(current, layer.weights, layer.biases, layer.activation || "none");
+                current = this.layerForward(
+                    current,
+                    layer.weights,
+                    layer.biases,
+                    layer.activation || "none"
+                );
             }
+
             return current;
         }
 
         forwardWithCache(inputs, layers) {
             this.numberArray(inputs, "Inputs");
             this.validateLayers(layers, inputs.length);
+
             const activations = [inputs.slice()];
             const zValues = [];
             let current = inputs.slice();
@@ -393,80 +540,124 @@
 
                 for (let neuron = 0; neuron < layer.weights.length; neuron++) {
                     let z = layer.biases[neuron];
-                    for (let i = 0; i < current.length; i++) z += current[i] * layer.weights[neuron][i];
+
+                    for (let i = 0; i < current.length; i++) {
+                        z += current[i] * layer.weights[neuron][i];
+                    }
+
                     layerZ.push(z);
                     layerOutputs.push(this.activate(z, activation));
                 }
+
                 zValues.push(layerZ);
                 activations.push(layerOutputs);
                 current = layerOutputs;
             }
-            return { predictions: current, activations, zValues };
+
+            return {predictions: current, activations, zValues};
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // LOSS FUNCTIONS
-        // --------------------------------------------------
+        // ==================================================
 
         mse(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
-            if (target.length !== prediction.length) throw new Error("Target and prediction sizes must match.");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
             let total = 0;
+
             for (let i = 0; i < target.length; i++) {
                 const difference = prediction[i] - target[i];
                 total += difference * difference;
             }
+
             return total / target.length;
         }
 
         mae(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
-            if (target.length !== prediction.length) throw new Error("Target and prediction sizes must match.");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
             let total = 0;
-            for (let i = 0; i < target.length; i++) total += Math.abs(prediction[i] - target[i]);
+
+            for (let i = 0; i < target.length; i++) {
+                total += Math.abs(prediction[i] - target[i]);
+            }
+
             return total / target.length;
         }
 
         mseDerivative(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
-            if (target.length !== prediction.length) throw new Error("Target and prediction sizes must match.");
-            return prediction.map((value, i) => (2 * (value - target[i])) / target.length);
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
+            return prediction.map((value, i) =>
+                2 * (value - target[i]) / target.length
+            );
         }
 
         maeDerivative(target, prediction) {
             this.numberArray(target, "Target");
             this.numberArray(prediction, "Prediction");
-            if (target.length !== prediction.length) throw new Error("Target and prediction sizes must match.");
+
+            if (target.length !== prediction.length) {
+                throw new Error("Target and prediction sizes must match.");
+            }
+
             return prediction.map((value, i) => {
                 const difference = value - target[i];
+
                 if (difference > 0) return 1 / target.length;
                 if (difference < 0) return -1 / target.length;
                 return 0;
             });
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // BACKPROPAGATION
-        // --------------------------------------------------
+        // ==================================================
 
         backpropagation(inputs, layers, target) {
             this.numberArray(target, "Target");
+
             const cache = this.forwardWithCache(inputs, layers);
             const predictions = cache.predictions;
-            if (target.length !== predictions.length) throw new Error("Target size must match network output size.");
+
+            if (target.length !== predictions.length) {
+                throw new Error("Target size must match network output size.");
+            }
 
             const layerCount = layers.length;
             const deltas = new Array(layerCount);
             const last = layerCount - 1;
+
             deltas[last] = [];
+
             const outputActivation = layers[last].activation || "none";
 
             for (let neuron = 0; neuron < predictions.length; neuron++) {
-                const lossDerivative = (2 * (predictions[neuron] - target[neuron])) / predictions.length;
-                const derivative = this.activationDerivative(cache.zValues[last][neuron], predictions[neuron], outputActivation);
+                const lossDerivative =
+                    2 * (predictions[neuron] - target[neuron]) / predictions.length;
+
+                const derivative = this.activationDerivative(
+                    cache.zValues[last][neuron],
+                    predictions[neuron],
+                    outputActivation
+                );
+
                 deltas[last][neuron] = lossDerivative * derivative;
             }
 
@@ -474,37 +665,54 @@
                 const layer = layers[layerIndex];
                 const nextLayer = layers[layerIndex + 1];
                 const activation = layer.activation || "none";
+
                 deltas[layerIndex] = [];
 
                 for (let neuron = 0; neuron < layer.weights.length; neuron++) {
                     let error = 0;
-                    for (let nextNeuron = 0; nextNeuron < nextLayer.weights.length; nextNeuron++) {
-                        error += nextLayer.weights[nextNeuron][neuron] * deltas[layerIndex + 1][nextNeuron];
+
+                    for (let nextNeuron = 0;
+                        nextNeuron < nextLayer.weights.length;
+                        nextNeuron++) {
+                        error += nextLayer.weights[nextNeuron][neuron] *
+                            deltas[layerIndex + 1][nextNeuron];
                     }
+
                     const derivative = this.activationDerivative(
                         cache.zValues[layerIndex][neuron],
                         cache.activations[layerIndex + 1][neuron],
                         activation
                     );
+
                     deltas[layerIndex][neuron] = error * derivative;
                 }
             }
 
             const weightGradients = [];
             const biasGradients = [];
+
             for (let layerIndex = 0; layerIndex < layerCount; layerIndex++) {
                 const layerWeightGradients = [];
                 const layerBiasGradients = [];
                 const previousOutputs = cache.activations[layerIndex];
 
-                for (let neuron = 0; neuron < layers[layerIndex].weights.length; neuron++) {
+                for (let neuron = 0;
+                    neuron < layers[layerIndex].weights.length;
+                    neuron++) {
                     const neuronGradients = [];
-                    for (let inputIndex = 0; inputIndex < previousOutputs.length; inputIndex++) {
-                        neuronGradients.push(deltas[layerIndex][neuron] * previousOutputs[inputIndex]);
+
+                    for (let inputIndex = 0;
+                        inputIndex < previousOutputs.length;
+                        inputIndex++) {
+                        neuronGradients.push(
+                            deltas[layerIndex][neuron] * previousOutputs[inputIndex]
+                        );
                     }
+
                     layerWeightGradients.push(neuronGradients);
                     layerBiasGradients.push(deltas[layerIndex][neuron]);
                 }
+
                 weightGradients.push(layerWeightGradients);
                 biasGradients.push(layerBiasGradients);
             }
@@ -517,27 +725,38 @@
             };
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // GRADIENT DESCENT AND DATASET TRAINING
-        // --------------------------------------------------
+        // ==================================================
 
         trainOne(inputs, layers, target, learningRate) {
-            if (typeof learningRate !== "number" || !Number.isFinite(learningRate) || learningRate < 0) {
+            if (typeof learningRate !== "number" ||
+                !Number.isFinite(learningRate) || learningRate < 0) {
                 throw new Error("Learning rate must be a finite, nonnegative number.");
             }
+
             const result = this.backpropagation(inputs, layers, target);
             const updatedLayers = this.copyLayers(layers);
 
             for (let layerIndex = 0; layerIndex < updatedLayers.length; layerIndex++) {
-                for (let neuron = 0; neuron < updatedLayers[layerIndex].weights.length; neuron++) {
-                    for (let weightIndex = 0; weightIndex < updatedLayers[layerIndex].weights[neuron].length; weightIndex++) {
+                for (let neuron = 0;
+                    neuron < updatedLayers[layerIndex].weights.length;
+                    neuron++) {
+                    for (let weightIndex = 0;
+                        weightIndex < updatedLayers[layerIndex].weights[neuron].length;
+                        weightIndex++) {
                         updatedLayers[layerIndex].weights[neuron][weightIndex] -=
-                            learningRate * result.weightGradients[layerIndex][neuron][weightIndex];
+                            learningRate *
+                            result.weightGradients[layerIndex][neuron][weightIndex];
                     }
-                    updatedLayers[layerIndex].biases[neuron] -= learningRate * result.biasGradients[layerIndex][neuron];
+
+                    updatedLayers[layerIndex].biases[neuron] -=
+                        learningRate * result.biasGradients[layerIndex][neuron];
                 }
             }
+
             this.validateLayers(updatedLayers, inputs.length);
+
             return {
                 updatedLayers,
                 predictions: result.predictions,
@@ -550,10 +769,14 @@
 
         evaluateDataset(layers, examples) {
             let totalLoss = 0;
+
             for (const example of examples) {
-                const prediction = this.forward(example.inputs, layers);
-                totalLoss += this.mse(example.target, prediction);
+                totalLoss += this.mse(
+                    example.target,
+                    this.forward(example.inputs, layers)
+                );
             }
+
             return totalLoss / examples.length;
         }
 
@@ -561,14 +784,20 @@
             if (!Array.isArray(examples) || examples.length === 0) {
                 throw new Error("Examples must be a non-empty array.");
             }
+
             for (let i = 0; i < examples.length; i++) {
                 const example = examples[i];
-                if (!example || typeof example !== "object") throw new Error("Example " + i + " is invalid.");
+
+                if (!example || typeof example !== "object") {
+                    throw new Error("Example " + i + " is invalid.");
+                }
+
                 this.numberArray(example.inputs, "Example " + i + " inputs");
                 this.numberArray(example.target, "Example " + i + " target");
-                const prediction = this.forward(example.inputs, layers);
-                if (prediction.length !== example.target.length) {
-                    throw new Error("Example " + i + " target size does not match the network output.");
+
+                if (this.forward(example.inputs, layers).length !== example.target.length) {
+                    throw new Error("Example " + i +
+                        " target size does not match the network output.");
                 }
             }
         }
@@ -577,25 +806,38 @@
             if (!Number.isInteger(epochs) || epochs < 1 || epochs > 10000) {
                 throw new Error("Epochs must be a whole number from 1 to 10000.");
             }
-            if (typeof learningRate !== "number" || !Number.isFinite(learningRate) || learningRate < 0) {
+
+            if (typeof learningRate !== "number" ||
+                !Number.isFinite(learningRate) || learningRate < 0) {
                 throw new Error("Learning rate must be a finite, nonnegative number.");
             }
+
             if (!Array.isArray(examples) || examples.length === 0) {
                 throw new Error("Examples must be a non-empty array.");
             }
 
             let currentLayers = this.copyLayers(layers);
             this.validateDataset(currentLayers, examples);
+
             const initialLoss = this.evaluateDataset(currentLayers, examples);
             const lossHistory = [];
 
             for (let epoch = 0; epoch < epochs; epoch++) {
                 for (const example of examples) {
-                    const result = this.trainOne(example.inputs, currentLayers, example.target, learningRate);
-                    currentLayers = result.updatedLayers;
+                    currentLayers = this.trainOne(
+                        example.inputs,
+                        currentLayers,
+                        example.target,
+                        learningRate
+                    ).updatedLayers;
                 }
+
                 const epochLoss = this.evaluateDataset(currentLayers, examples);
-                if (!Number.isFinite(epochLoss)) throw new Error("Training produced an invalid loss.");
+
+                if (!Number.isFinite(epochLoss)) {
+                    throw new Error("Training produced an invalid loss.");
+                }
+
                 lossHistory.push(epochLoss);
             }
 
@@ -610,66 +852,89 @@
             };
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // TEXT TOKENIZER AND VOCABULARY
-        // --------------------------------------------------
+        // ==================================================
 
         get specialTokens() {
             return ["<PAD>", "<UNK>", "<BOS>", "<EOS>"];
         }
 
         tokenize(text) {
-            if (typeof text !== "string") throw new Error("Text must be a string.");
+            if (typeof text !== "string") {
+                throw new Error("Text must be a string.");
+            }
+
             const normalized = text.normalize("NFKC").toLowerCase();
-            const matches = normalized.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*|[^\s\p{L}\p{N}]/gu);
-            return matches || [];
+
+            return normalized.match(
+                /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*|[^\s\p{L}\p{N}]/gu
+            ) || [];
         }
 
         validateVocabulary(vocabulary) {
-            if (!vocabulary || typeof vocabulary !== "object" || !Array.isArray(vocabulary.tokens)) {
+            if (!vocabulary || typeof vocabulary !== "object" ||
+                !Array.isArray(vocabulary.tokens)) {
                 throw new Error('Vocabulary must look like {"tokens":[...]} .');
             }
+
             const special = this.specialTokens;
-            if (vocabulary.tokens.length < special.length) throw new Error("Vocabulary is missing special tokens.");
+
+            if (vocabulary.tokens.length < special.length) {
+                throw new Error("Vocabulary is missing special tokens.");
+            }
+
             for (let i = 0; i < special.length; i++) {
                 if (vocabulary.tokens[i] !== special[i]) {
                     throw new Error("Vocabulary special tokens must occupy IDs 0 through 3.");
                 }
             }
+
             const seen = new Set();
+
             for (const token of vocabulary.tokens) {
-                if (typeof token !== "string" || token.length === 0) throw new Error("Vocabulary tokens must be non-empty strings.");
-                if (seen.has(token)) throw new Error("Vocabulary contains a duplicate token: " + token);
+                if (typeof token !== "string" || token.length === 0) {
+                    throw new Error("Vocabulary tokens must be non-empty strings.");
+                }
+
+                if (seen.has(token)) {
+                    throw new Error("Vocabulary contains a duplicate token: " + token);
+                }
+
                 seen.add(token);
             }
+
             return true;
         }
 
         createVocabularyFromText(text) {
-            const words = this.tokenize(text);
             const tokens = this.specialTokens.slice();
             const seen = new Set(tokens);
-            for (const word of words) {
+
+            for (const word of this.tokenize(text)) {
                 if (!seen.has(word)) {
                     tokens.push(word);
                     seen.add(word);
                 }
             }
-            return { tokens };
+
+            return {tokens};
         }
 
         addTextToVocabulary(text, vocabulary) {
             this.validateVocabulary(vocabulary);
-            const words = this.tokenize(text);
-            const updatedTokens = vocabulary.tokens.slice();
-            const seen = new Set(updatedTokens);
-            for (const word of words) {
+
+            const tokens = vocabulary.tokens.slice();
+            const seen = new Set(tokens);
+
+            for (const word of this.tokenize(text)) {
                 if (!seen.has(word)) {
-                    updatedTokens.push(word);
+                    tokens.push(word);
                     seen.add(word);
                 }
             }
-            return { tokens: updatedTokens };
+
+            return {tokens};
         }
 
         getTokenID(token, vocabulary) {
@@ -679,114 +944,127 @@
 
         encodeTextToIDs(text, vocabulary) {
             this.validateVocabulary(vocabulary);
-            const words = this.tokenize(text);
+
             const ids = [2];
-            for (const word of words) ids.push(this.getTokenID(word, vocabulary));
+
+            for (const token of this.tokenize(text)) {
+                ids.push(this.getTokenID(token, vocabulary));
+            }
+
             ids.push(3);
             return ids;
         }
 
         decodeIDsToText(ids, vocabulary) {
             this.validateVocabulary(vocabulary);
-            if (!Array.isArray(ids)) throw new Error("Token IDs must be an array.");
-            const decodedTokens = [];
+
+            if (!Array.isArray(ids)) {
+                throw new Error("Token IDs must be an array.");
+            }
+
+            const output = [];
+
             for (const id of ids) {
-                if (!Number.isInteger(id)) throw new Error("Every token ID must be a whole number.");
-                if (id < 0 || id >= vocabulary.tokens.length) throw new Error("Token ID " + id + " is outside the vocabulary.");
+                if (!Number.isInteger(id)) {
+                    throw new Error("Every token ID must be a whole number.");
+                }
+
+                if (id < 0 || id >= vocabulary.tokens.length) {
+                    throw new Error("Token ID " + id + " is outside the vocabulary.");
+                }
+
                 const token = vocabulary.tokens[id];
+
                 if (token === "<PAD>" || token === "<BOS>") continue;
                 if (token === "<EOS>") break;
-                decodedTokens.push(token);
+
+                output.push(token);
             }
-            return decodedTokens.join(" ")
+
+            return output.join(" ")
                 .replace(/\s+([,.;:!?%])/gu, "$1")
                 .replace(/([([{])\s+/gu, "$1")
                 .replace(/\s+([)\]}])/gu, "$1");
         }
 
-        // --------------------------------------------------
-        // EMBEDDING TABLES
-        // --------------------------------------------------
+        // ==================================================
+        // EMBEDDINGS
+        // ==================================================
 
-        // Deterministic pseudo-random generator. The same seed gives the
-        // same initial embedding table, which makes experiments repeatable.
-        seededRandom(seed) {
-            let state = seed >>> 0;
-            return function () {
-                state = (state + 0x6D2B79F5) >>> 0;
-                let value = state;
-                value = Math.imul(value ^ (value >>> 15), value | 1);
-                value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-                return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-            };
-        }
-
-        // Checks that an embedding table matches its declared dimensions.
         validateEmbeddings(table) {
-            if (!table || typeof table !== "object" || !Array.isArray(table.values)) {
+            if (!table || typeof table !== "object" ||
+                !Array.isArray(table.values)) {
                 throw new Error('Embedding table must contain a "values" array.');
             }
+
             if (!Number.isInteger(table.vocabularySize) || table.vocabularySize < 1) {
                 throw new Error("Embedding vocabularySize must be a positive whole number.");
             }
+
             if (!Number.isInteger(table.dimensions) || table.dimensions < 1) {
                 throw new Error("Embedding dimensions must be a positive whole number.");
             }
-            if (!Array.isArray(table.tokens) || table.tokens.length !== table.vocabularySize) {
+
+            if (!Array.isArray(table.tokens) ||
+                table.tokens.length !== table.vocabularySize) {
                 throw new Error("Embedding table must store one token name per row.");
             }
+
             if (table.values.length !== table.vocabularySize) {
                 throw new Error("Embedding row count must equal vocabularySize.");
             }
+
             for (let i = 0; i < table.tokens.length; i++) {
-                if (typeof table.tokens[i] !== "string" || table.tokens[i].length === 0) {
+                if (typeof table.tokens[i] !== "string" ||
+                    table.tokens[i].length === 0) {
                     throw new Error("Embedding table token names must be non-empty strings.");
                 }
             }
+
             for (let row = 0; row < table.values.length; row++) {
-                if (!Array.isArray(table.values[row]) || table.values[row].length !== table.dimensions) {
+                if (!Array.isArray(table.values[row]) ||
+                    table.values[row].length !== table.dimensions) {
                     throw new Error("Embedding row " + row + " has the wrong dimensions.");
                 }
+
                 for (const value of table.values[row]) {
                     if (typeof value !== "number" || !Number.isFinite(value)) {
                         throw new Error("Embedding values must be finite numbers.");
                     }
                 }
             }
+
             return true;
         }
 
-        // Creates one vector for every token in the vocabulary.
         createEmbeddingTable(vocabulary, dimensions, seed) {
             this.validateVocabulary(vocabulary);
+
             if (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > 256) {
                 throw new Error("Embedding dimensions must be a whole number from 1 to 256.");
             }
-            if (!Number.isFinite(seed)) throw new Error("Seed must be a finite number.");
 
-            const vocabularySize = vocabulary.tokens.length;
-            // Prevent accidentally creating an enormous table in the browser.
-            if (vocabularySize * dimensions > 2000000) {
-                throw new Error("Embedding table is too large. Reduce vocabulary size or dimensions.");
+            if (!Number.isFinite(seed)) {
+                throw new Error("Seed must be a finite number.");
             }
 
-            const random = this.seededRandom(Math.trunc(seed));
+            const vocabularySize = vocabulary.tokens.length;
+
+            if (vocabularySize * dimensions > 2000000) {
+                throw new Error("Embedding table is too large.");
+            }
+
+            const random = this.seededRandom(seed);
             const limit = Math.sqrt(3 / dimensions);
             const values = [];
 
             for (let token = 0; token < vocabularySize; token++) {
                 const vector = [];
 
-                // Keep the padding token at zero so padding adds no signal.
-                if (token === 0) {
-                    for (let dimension = 0; dimension < dimensions; dimension++) {
-                        vector.push(0);
-                    }
-                } else {
-                    for (let dimension = 0; dimension < dimensions; dimension++) {
-                        vector.push((random() * 2 - 1) * limit);
-                    }
+                for (let d = 0; d < dimensions; d++) {
+                    vector.push(token === 0 ? 0 : (random() * 2 - 1) * limit);
                 }
+
                 values.push(vector);
             }
 
@@ -798,8 +1076,6 @@
             };
         }
 
-        // Expands an existing table to match a longer vocabulary.
-        // Existing vectors and token IDs are preserved exactly.
         extendEmbeddingTable(table, vocabulary, seed) {
             this.validateEmbeddings(table);
             this.validateVocabulary(vocabulary);
@@ -814,54 +1090,69 @@
                 }
             }
 
-            // Generate a full deterministic table, then restore all old rows.
-            const expanded = this.createEmbeddingTable(vocabulary, table.dimensions, seed);
+            const expanded = this.createEmbeddingTable(
+                vocabulary,
+                table.dimensions,
+                seed
+            );
+
             for (let i = 0; i < table.vocabularySize; i++) {
                 expanded.values[i] = table.values[i].slice();
             }
+
             return expanded;
         }
 
-        // Retrieves the embedding vector for every requested token ID.
         lookupEmbeddingVectors(tokenIDs, table) {
             this.validateEmbeddings(table);
+
             if (!Array.isArray(tokenIDs) || tokenIDs.length === 0) {
                 throw new Error("Token IDs must be a non-empty array.");
             }
 
             return tokenIDs.map(id => {
-                if (!Number.isInteger(id)) throw new Error("Token IDs must be whole numbers.");
+                if (!Number.isInteger(id)) {
+                    throw new Error("Token IDs must be whole numbers.");
+                }
+
                 if (id < 0 || id >= table.vocabularySize) {
                     throw new Error("Token ID " + id + " is outside the embedding table.");
                 }
+
                 return table.values[id].slice();
             });
         }
 
-        // A simple sequence summary: average all selected token vectors.
-        // This is useful for inspection and basic experiments, but it does
-        // not preserve word order. The later sequence model will do that.
         averageEmbeddingVectors(tokenIDs, table) {
             const vectors = this.lookupEmbeddingVectors(tokenIDs, table);
             const result = new Array(table.dimensions).fill(0);
+
             for (const vector of vectors) {
-                for (let i = 0; i < table.dimensions; i++) result[i] += vector[i];
+                for (let d = 0; d < table.dimensions; d++) {
+                    result[d] += vector[d];
+                }
             }
-            for (let i = 0; i < result.length; i++) result[i] /= vectors.length;
+
+            for (let d = 0; d < result.length; d++) {
+                result[d] /= vectors.length;
+            }
+
             return result;
         }
 
-        // Applies gradients to the rows belonging to the given token IDs.
-        // Each gradient vector is dLoss/dEmbedding for that token occurrence.
         updateEmbeddingTable(table, tokenIDs, gradients, learningRate) {
             this.validateEmbeddings(table);
+
             if (!Array.isArray(tokenIDs) || tokenIDs.length === 0) {
                 throw new Error("Token IDs must be a non-empty array.");
             }
+
             if (!Array.isArray(gradients) || gradients.length !== tokenIDs.length) {
                 throw new Error("There must be one gradient vector per token ID.");
             }
-            if (typeof learningRate !== "number" || !Number.isFinite(learningRate) || learningRate < 0) {
+
+            if (typeof learningRate !== "number" ||
+                !Number.isFinite(learningRate) || learningRate < 0) {
                 throw new Error("Learning rate must be a finite, nonnegative number.");
             }
 
@@ -874,18 +1165,26 @@
 
             for (let i = 0; i < tokenIDs.length; i++) {
                 const id = tokenIDs[i];
-                if (!Number.isInteger(id) || id < 0 || id >= table.vocabularySize) {
+
+                if (!Number.isInteger(id) || id < 0 ||
+                    id >= table.vocabularySize) {
                     throw new Error("Token ID " + id + " is outside the embedding table.");
                 }
+
                 const gradient = gradients[i];
-                if (!Array.isArray(gradient) || gradient.length !== table.dimensions) {
+
+                if (!Array.isArray(gradient) ||
+                    gradient.length !== table.dimensions) {
                     throw new Error("Gradient " + i + " has the wrong dimensions.");
                 }
+
                 for (let d = 0; d < table.dimensions; d++) {
-                    if (typeof gradient[d] !== "number" || !Number.isFinite(gradient[d])) {
+                    if (typeof gradient[d] !== "number" ||
+                        !Number.isFinite(gradient[d])) {
                         throw new Error("Gradient values must be finite numbers.");
                     }
-                    // The padding vector stays zero and is never trained.
+
+                    // The padding token remains zero.
                     if (id !== 0) {
                         updated.values[id][d] -= learningRate * gradient[d];
                     }
@@ -896,13 +1195,358 @@
             return updated;
         }
 
-        // --------------------------------------------------
+        // ==================================================
+        // RECURRENT SEQUENCE MODEL (VANILLA RNN)
+        // ==================================================
+
+        // Checks model matrices and their dimensions.
+        validateSequenceModel(model) {
+            if (!model || model.type !== "myai-rnn-v1") {
+                throw new Error("This is not a supported My AI sequence model.");
+            }
+
+            const V = model.vocabularySize;
+            const E = model.embeddingDimensions;
+            const H = model.hiddenSize;
+
+            if (!Number.isInteger(V) || V < 4 ||
+                !Number.isInteger(E) || E < 1 ||
+                !Number.isInteger(H) || H < 1) {
+                throw new Error("Model dimensions are invalid.");
+            }
+
+            if (!Array.isArray(model.tokens) || model.tokens.length !== V) {
+                throw new Error("Model vocabulary size does not match its tokens.");
+            }
+
+            if (!Array.isArray(model.embeddings) || model.embeddings.length !== V) {
+                throw new Error("Model embedding count is invalid.");
+            }
+
+            if (!Array.isArray(model.inputWeights) ||
+                model.inputWeights.length !== H) {
+                throw new Error("Model input weights are invalid.");
+            }
+
+            if (!Array.isArray(model.recurrentWeights) ||
+                model.recurrentWeights.length !== H) {
+                throw new Error("Model recurrent weights are invalid.");
+            }
+
+            if (!Array.isArray(model.hiddenBiases) ||
+                model.hiddenBiases.length !== H) {
+                throw new Error("Model hidden biases are invalid.");
+            }
+
+            if (!Array.isArray(model.outputWeights) ||
+                model.outputWeights.length !== V) {
+                throw new Error("Model output weights are invalid.");
+            }
+
+            if (!Array.isArray(model.outputBiases) ||
+                model.outputBiases.length !== V) {
+                throw new Error("Model output biases are invalid.");
+            }
+
+            const checkMatrix = (matrix, rows, columns, name) => {
+                if (!Array.isArray(matrix) || matrix.length !== rows) {
+                    throw new Error(name + " has the wrong row count.");
+                }
+
+                for (const row of matrix) {
+                    if (!Array.isArray(row) || row.length !== columns) {
+                        throw new Error(name + " has the wrong column count.");
+                    }
+
+                    for (const value of row) {
+                        if (typeof value !== "number" || !Number.isFinite(value)) {
+                            throw new Error(name + " contains an invalid number.");
+                        }
+                    }
+                }
+            };
+
+            checkMatrix(model.embeddings, V, E, "Embeddings");
+            checkMatrix(model.inputWeights, H, E, "Input weights");
+            checkMatrix(model.recurrentWeights, H, H, "Recurrent weights");
+            checkMatrix(model.outputWeights, V, H, "Output weights");
+
+            for (const value of model.hiddenBiases) {
+                if (typeof value !== "number" || !Number.isFinite(value)) {
+                    throw new Error("Hidden biases contain an invalid number.");
+                }
+            }
+
+            for (const value of model.outputBiases) {
+                if (typeof value !== "number" || !Number.isFinite(value)) {
+                    throw new Error("Output biases contain an invalid number.");
+                }
+            }
+
+            return true;
+        }
+
+        // Creates a recurrent neural network and copies in the existing embeddings.
+        initializeSequenceModel(vocabulary, embeddingTable, hiddenSize, seed) {
+            this.validateVocabulary(vocabulary);
+            this.validateEmbeddings(embeddingTable);
+
+            if (embeddingTable.vocabularySize !== vocabulary.tokens.length) {
+                throw new Error("Vocabulary and embedding table sizes do not match.");
+            }
+
+            for (let i = 0; i < vocabulary.tokens.length; i++) {
+                if (embeddingTable.tokens[i] !== vocabulary.tokens[i]) {
+                    throw new Error("Vocabulary and embedding token order do not match.");
+                }
+            }
+
+            if (!Number.isInteger(hiddenSize) ||
+                hiddenSize < 1 || hiddenSize > 256) {
+                throw new Error("Hidden size must be a whole number from 1 to 256.");
+            }
+
+            if (!Number.isFinite(seed)) {
+                throw new Error("Seed must be a finite number.");
+            }
+
+            const V = vocabulary.tokens.length;
+            const E = embeddingTable.dimensions;
+            const H = hiddenSize;
+
+            if (V * H + H * H + H * E > 2000000) {
+                throw new Error("Sequence model is too large for this browser project.");
+            }
+
+            const random = this.seededRandom(seed);
+            const inputLimit = Math.sqrt(1 / E);
+            const recurrentLimit = Math.sqrt(1 / H);
+            const outputLimit = Math.sqrt(1 / H);
+
+            const makeMatrix = (rows, columns, limit) => {
+                const matrix = [];
+
+                for (let r = 0; r < rows; r++) {
+                    const row = [];
+
+                    for (let c = 0; c < columns; c++) {
+                        row.push((random() * 2 - 1) * limit);
+                    }
+
+                    matrix.push(row);
+                }
+
+                return matrix;
+            };
+
+            const model = {
+                type: "myai-rnn-v1",
+                vocabularySize: V,
+                embeddingDimensions: E,
+                hiddenSize: H,
+                tokens: vocabulary.tokens.slice(),
+                embeddings: embeddingTable.values.map(row => row.slice()),
+                inputWeights: makeMatrix(H, E, inputLimit),
+                recurrentWeights: makeMatrix(H, H, recurrentLimit),
+                hiddenBiases: new Array(H).fill(0),
+                outputWeights: makeMatrix(V, H, outputLimit),
+                outputBiases: new Array(V).fill(0)
+            };
+
+            // The padding embedding always stays zero.
+            model.embeddings[0] = new Array(E).fill(0);
+
+            this.validateSequenceModel(model);
+            return model;
+        }
+
+        // Converts output scores into probabilities.
+        // PAD and BOS are blocked because they should not be generated as words.
+        softmaxLanguage(logits) {
+            if (!Array.isArray(logits) || logits.length < 4) {
+                throw new Error("The model needs at least four vocabulary tokens.");
+            }
+
+            const allowed = [];
+            let maximum = -Infinity;
+
+            for (let i = 0; i < logits.length; i++) {
+                if (i === 0 || i === 2) continue;
+
+                if (!Number.isFinite(logits[i])) {
+                    throw new Error("Model generated an invalid output score.");
+                }
+
+                allowed.push(i);
+                if (logits[i] > maximum) maximum = logits[i];
+            }
+
+            const probabilities = new Array(logits.length).fill(0);
+            let total = 0;
+
+            for (const id of allowed) {
+                const value = Math.exp(logits[id] - maximum);
+                probabilities[id] = value;
+                total += value;
+            }
+
+            if (!Number.isFinite(total) || total <= 0) {
+                throw new Error("Could not calculate output probabilities.");
+            }
+
+            for (const id of allowed) {
+                probabilities[id] /= total;
+            }
+
+            return probabilities;
+        }
+
+        // Processes input tokens in order.
+        // The hidden state carries information forward from earlier tokens.
+        runSequenceForward(tokenIDs, model) {
+            this.validateSequenceModel(model);
+
+            if (!Array.isArray(tokenIDs) || tokenIDs.length === 0) {
+                throw new Error("Token IDs must be a non-empty array.");
+            }
+
+            if (tokenIDs.length > 512) {
+                throw new Error("A sequence may contain at most 512 tokens in this version.");
+            }
+
+            if (tokenIDs.length * model.vocabularySize > 500000) {
+                throw new Error("This sequence would produce too many token probabilities. Shorten the sequence or vocabulary.");
+            }
+
+            const H = model.hiddenSize;
+            let hidden = new Array(H).fill(0);
+
+            const hiddenStates = [];
+            const probabilities = [];
+            const predictedTokenIDs = [];
+
+            for (let position = 0; position < tokenIDs.length; position++) {
+                const tokenID = tokenIDs[position];
+
+                if (!Number.isInteger(tokenID) ||
+                    tokenID < 0 || tokenID >= model.vocabularySize) {
+                    throw new Error(
+                        "Token ID at position " + position +
+                        " is outside the model vocabulary."
+                    );
+                }
+
+                const embedding = model.embeddings[tokenID];
+                const previousHidden = hidden;
+                const nextHidden = new Array(H);
+
+                // New hidden state = tanh(input + previous state + bias).
+                for (let h = 0; h < H; h++) {
+                    let value = model.hiddenBiases[h];
+
+                    for (let e = 0; e < model.embeddingDimensions; e++) {
+                        value += model.inputWeights[h][e] * embedding[e];
+                    }
+
+                    for (let j = 0; j < H; j++) {
+                        value += model.recurrentWeights[h][j] * previousHidden[j];
+                    }
+
+                    nextHidden[h] = Math.tanh(value);
+                }
+
+                hidden = nextHidden;
+                hiddenStates.push(hidden.slice());
+
+                // Calculate a score for every possible next token.
+                const logits = new Array(model.vocabularySize);
+
+                for (let token = 0; token < model.vocabularySize; token++) {
+                    let score = model.outputBiases[token];
+
+                    for (let h = 0; h < H; h++) {
+                        score += model.outputWeights[token][h] * hidden[h];
+                    }
+
+                    logits[token] = score;
+                }
+
+                const tokenProbabilities = this.softmaxLanguage(logits);
+                probabilities.push(tokenProbabilities);
+
+                let bestID = 1;
+                let bestProbability = -1;
+
+                for (let token = 0; token < tokenProbabilities.length; token++) {
+                    if (tokenProbabilities[token] > bestProbability) {
+                        bestProbability = tokenProbabilities[token];
+                        bestID = token;
+                    }
+                }
+
+                predictedTokenIDs.push(bestID);
+            }
+
+            return {
+                hiddenStates,
+                probabilities,
+                predictedTokenIDs
+            };
+        }
+
+        // Returns the next-token prediction after all supplied tokens.
+        predictNext(tokenIDs, model) {
+            const result = this.runSequenceForward(tokenIDs, model);
+
+            const probabilities =
+                result.probabilities[result.probabilities.length - 1];
+
+            const tokenID =
+                result.predictedTokenIDs[result.predictedTokenIDs.length - 1];
+
+            return {
+                tokenID,
+                token: model.tokens[tokenID],
+                probability: probabilities[tokenID],
+                probabilities
+            };
+        }
+
+        // Extracts the model's current embeddings into the 0.6B table format.
+        extractModelEmbeddings(model) {
+            this.validateSequenceModel(model);
+
+            return {
+                vocabularySize: model.vocabularySize,
+                dimensions: model.embeddingDimensions,
+                tokens: model.tokens.slice(),
+                values: model.embeddings.map(row => row.slice())
+            };
+        }
+
+        // Returns model dimensions so we can inspect its architecture.
+        getSequenceModelInfo(model) {
+            this.validateSequenceModel(model);
+
+            return {
+                type: model.type,
+                vocabularySize: model.vocabularySize,
+                embeddingDimensions: model.embeddingDimensions,
+                hiddenSize: model.hiddenSize,
+                inputWeightShape: [model.hiddenSize, model.embeddingDimensions],
+                recurrentWeightShape: [model.hiddenSize, model.hiddenSize],
+                outputWeightShape: [model.vocabularySize, model.hiddenSize]
+            };
+        }
+
+        // ==================================================
         // SCRATCH BLOCK HANDLERS: ORIGINAL NETWORK
-        // --------------------------------------------------
+        // ==================================================
 
         calculateNeuron(args) {
             return Number(args.X1) * Number(args.W1) +
-                Number(args.X2) * Number(args.W2) + Number(args.BIAS);
+                Number(args.X2) * Number(args.W2) +
+                Number(args.BIAS);
         }
 
         relu(args) {
@@ -911,7 +1555,9 @@
 
         sigmoid(args) {
             const x = Number(args.X);
+
             if (x >= 0) return 1 / (1 + Math.exp(-x));
+
             const exp = Math.exp(x);
             return exp / (1 + exp);
         }
@@ -990,9 +1636,9 @@
             ));
         }
 
-        // --------------------------------------------------
-        // SCRATCH BLOCK HANDLERS: TEXT PROCESSING
-        // --------------------------------------------------
+        // ==================================================
+        // SCRATCH BLOCK HANDLERS: TEXT AND VOCABULARY
+        // ==================================================
 
         tokenizeText(args) {
             return this.report(() => this.tokenize(args.TEXT));
@@ -1031,9 +1677,9 @@
             });
         }
 
-        // --------------------------------------------------
+        // ==================================================
         // SCRATCH BLOCK HANDLERS: EMBEDDINGS
-        // --------------------------------------------------
+        // ==================================================
 
         createEmbeddings(args) {
             return this.report(() => this.createEmbeddingTable(
@@ -1071,6 +1717,45 @@
                 this.parseJSON(args.TOKENS, "Token IDs"),
                 this.parseJSON(args.GRADIENTS, "Gradients"),
                 Number(args.RATE)
+            ));
+        }
+
+        // ==================================================
+        // SCRATCH BLOCK HANDLERS: SEQUENCE MODEL
+        // ==================================================
+
+        createSequenceModel(args) {
+            return this.report(() => this.initializeSequenceModel(
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.EMBEDDINGS, "Embedding table"),
+                Number(args.HIDDEN),
+                Number(args.SEED)
+            ));
+        }
+
+        runSequence(args) {
+            return this.report(() => this.runSequenceForward(
+                this.parseJSON(args.TOKENS, "Token IDs"),
+                this.parseJSON(args.MODEL, "Sequence model")
+            ));
+        }
+
+        predictNextToken(args) {
+            return this.report(() => this.predictNext(
+                this.parseJSON(args.TOKENS, "Token IDs"),
+                this.parseJSON(args.MODEL, "Sequence model")
+            ));
+        }
+
+        getModelEmbeddings(args) {
+            return this.report(() => this.extractModelEmbeddings(
+                this.parseJSON(args.MODEL, "Sequence model")
+            ));
+        }
+
+        sequenceModelInfo(args) {
+            return this.report(() => this.getSequenceModelInfo(
+                this.parseJSON(args.MODEL, "Sequence model")
             ));
         }
     }
