@@ -356,6 +356,21 @@
                             MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
                         }
                     },
+                    // Text generation block added in version 0.6F.
+                    {
+                        opcode: "generateResponse",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "generate response to [PROMPT] model [MODEL] vocabulary [VOCAB] max tokens [MAX]",
+                        arguments: {
+                            PROMPT: {type: Scratch.ArgumentType.STRING, defaultValue: "user: what is an and gate? gef:"},
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            },
+                            MAX: {type: Scratch.ArgumentType.NUMBER, defaultValue: 50}
+                        }
+                    },
                     {
                         opcode: "getModelEmbeddings",
                         blockType: Scratch.BlockType.REPORTER,
@@ -2076,6 +2091,146 @@
             };
         }
 
+        // Generates a reply one token at a time from a text prompt.
+        // The prompt's trailing EOS is removed so the model continues the prompt
+        // instead of treating the prompt as a completed sequence.
+        generateLanguageResponse(prompt, model, vocabulary, maxTokens) {
+            this.validateSequenceModel(model);
+            this.validateVocabulary(vocabulary);
+
+            if (typeof prompt !== "string") {
+                throw new Error("The prompt must be text.");
+            }
+
+            // The vocabulary and model must assign the same ID to every token.
+            if (vocabulary.tokens.length !== model.vocabularySize ||
+                vocabulary.tokens.some((token, index) => token !== model.tokens[index])) {
+                throw new Error("The supplied vocabulary does not match the model's vocabulary. Update the model before generating text.");
+            }
+
+            if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) {
+                throw new Error("Maximum tokens must be a whole number from 1 to 512.");
+            }
+
+            // Encoding adds BOS at the start and EOS at the end.
+            // Keep BOS, but remove the final EOS because this is an unfinished prompt.
+            const promptIDs = this.encodeTextToIDs(prompt, vocabulary);
+            if (promptIDs.length > 0 && promptIDs[promptIDs.length - 1] === 3) {
+                promptIDs.pop();
+            }
+
+            if (promptIDs.length === 0) {
+                promptIDs.push(2);
+            }
+
+            if (promptIDs.length > 512) {
+                throw new Error("The prompt is too long. Use no more than 510 text tokens.");
+            }
+
+            const H = model.hiddenSize;
+            let hidden = new Array(H).fill(0);
+
+            // Read the prompt through the recurrent layer once to build its context.
+            // We do not calculate every vocabulary prediction at every prompt position.
+            for (const tokenID of promptIDs) {
+                const embedding = model.embeddings[tokenID];
+                const previousHidden = hidden;
+                const nextHidden = new Array(H);
+
+                for (let h = 0; h < H; h++) {
+                    let value = model.hiddenBiases[h];
+
+                    for (let e = 0; e < model.embeddingDimensions; e++) {
+                        value += model.inputWeights[h][e] * embedding[e];
+                    }
+
+                    for (let j = 0; j < H; j++) {
+                        value += model.recurrentWeights[h][j] * previousHidden[j];
+                    }
+
+                    nextHidden[h] = Math.tanh(value);
+                }
+
+                hidden = nextHidden;
+            }
+
+            const generatedTokenIDs = [];
+            let stoppedByEOS = false;
+
+            for (let step = 0; step < maxTokens; step++) {
+                // Predict the next token from the current hidden state.
+                const logits = new Array(model.vocabularySize);
+
+                for (let tokenID = 0; tokenID < model.vocabularySize; tokenID++) {
+                    let score = model.outputBiases[tokenID];
+
+                    for (let h = 0; h < H; h++) {
+                        score += model.outputWeights[tokenID][h] * hidden[h];
+                    }
+
+                    logits[tokenID] = score;
+                }
+
+                const probabilities = this.softmaxLanguage(logits);
+
+                // PAD and BOS are structural tokens, so do not generate them as reply text.
+                // EOS remains available because it tells generation when to stop.
+                let bestTokenID = -1;
+                let bestProbability = -Infinity;
+
+                for (let tokenID = 0; tokenID < probabilities.length; tokenID++) {
+                    if (tokenID === 0 || tokenID === 2) continue;
+
+                    const probability = probabilities[tokenID];
+                    if (Number.isFinite(probability) && probability > bestProbability) {
+                        bestProbability = probability;
+                        bestTokenID = tokenID;
+                    }
+                }
+
+                if (bestTokenID === -1) {
+                    throw new Error("The model could not select a valid next token.");
+                }
+
+                // EOS is a stop signal, not part of the visible reply.
+                if (bestTokenID === 3) {
+                    stoppedByEOS = true;
+                    break;
+                }
+
+                generatedTokenIDs.push(bestTokenID);
+
+                // Feed the generated token back into the recurrent layer for the
+                // next prediction. This avoids reprocessing the entire prompt each time.
+                const embedding = model.embeddings[bestTokenID];
+                const previousHidden = hidden;
+                const nextHidden = new Array(H);
+
+                for (let h = 0; h < H; h++) {
+                    let value = model.hiddenBiases[h];
+
+                    for (let e = 0; e < model.embeddingDimensions; e++) {
+                        value += model.inputWeights[h][e] * embedding[e];
+                    }
+
+                    for (let j = 0; j < H; j++) {
+                        value += model.recurrentWeights[h][j] * previousHidden[j];
+                    }
+
+                    nextHidden[h] = Math.tanh(value);
+                }
+
+                hidden = nextHidden;
+            }
+
+            return {
+                text: this.decodeIDsToText(generatedTokenIDs, vocabulary),
+                tokenIDs: generatedTokenIDs,
+                generatedTokenCount: generatedTokenIDs.length,
+                stoppedByEOS
+            };
+        }
+
         // Extracts the model's current embeddings into the 0.6B table format.
         extractModelEmbeddings(model) {
             this.validateSequenceModel(model);
@@ -2345,6 +2500,22 @@
             ));
         }
 
+        // Returns plain text so TurboWarp can display it directly in a say block.
+        generateResponse(args) {
+            try {
+                const result = this.generateLanguageResponse(
+                    args.PROMPT,
+                    this.parseJSON(args.MODEL, "Sequence model"),
+                    this.parseJSON(args.VOCAB, "Vocabulary"),
+                    Number(args.MAX)
+                );
+
+                return result.text;
+            } catch (error) {
+                return "[GEF error] " + (error.message || "An unknown error occurred.");
+            }
+        }
+
         getModelEmbeddings(args) {
             return this.report(() => this.extractModelEmbeddings(
                 this.parseJSON(args.MODEL, "Sequence model")
@@ -2356,22 +2527,23 @@
                 this.parseJSON(args.MODEL, "Sequence model")
             ));
         }
-       extractTrainedModel(args) {
-        return this.report(() => {
-            const result = this.parseJSON(
-                args.RESULT,
-                "Training result"
-            );
 
-        if (!result || !result.trainedModel) {
-            throw new Error("Training result does not contain a trained model.");
+        extractTrainedModel(args) {
+            return this.report(() => {
+                const result = this.parseJSON(
+                    args.RESULT,
+                    "Training result"
+                );
+
+                if (!result || !result.trainedModel) {
+                    throw new Error("Training result does not contain a trained model.");
+                }
+
+                this.validateSequenceModel(result.trainedModel);
+
+                return result.trainedModel;
+            });
         }
-
-        this.validateSequenceModel(result.trainedModel);
-
-        return result.trainedModel;
-    });
-}
     }
 
     Scratch.extensions.register(new MyAI());
