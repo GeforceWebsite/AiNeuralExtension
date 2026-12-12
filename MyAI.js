@@ -311,6 +311,17 @@
                         }
                     },
                     {
+                        opcode: "extractTrainedModel",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "extract trained model from result [RESULT]",
+                        arguments: {
+                            RESULT: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: "{}"
+                                }
+                        }
+                    },
+                    {
                         opcode: "setSequenceModelName",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "set model [MODEL] name to [NAME]",
@@ -2345,6 +2356,22 @@
                 this.parseJSON(args.MODEL, "Sequence model")
             ));
         }
+       extractTrainedModel(args) {
+        return this.report(() => {
+            const result = this.parseJSON(
+                args.RESULT,
+                "Training result"
+            );
+
+        if (!result || !result.trainedModel) {
+            throw new Error("Training result does not contain a trained model.");
+        }
+
+        this.validateSequenceModel(result.trainedModel);
+
+        return result.trainedModel;
+    });
+}
     }
 
     Scratch.extensions.register(new MyAI());
