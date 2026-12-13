@@ -576,6 +576,21 @@
             };
         }
 
+        // Fisher-Yates shuffle (in place). Pass this.seededRandom(seed) as
+        // `random` for reproducible benchmarks; defaults to Math.random.
+        shuffleArray(array, random) {
+            const rand = random || Math.random;
+
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(rand() * (i + 1));
+                const tmp = array[i];
+                array[i] = array[j];
+                array[j] = tmp;
+            }
+
+            return array;
+        }
+
         // ==================================================
         // ACTIVATION FUNCTIONS AND DENSE NETWORK
         // ==================================================
@@ -2172,8 +2187,22 @@
             this._vocabMatches.set(vocabulary, model);
         }
 
-        // Converts a training dataset into token-ID sequences.
-        // Each item may be a raw ID array, {tokens:[...]}, or {text:"..."}.
+        // Converts a training dataset into prepared examples:
+        //   {tokens, responseStart, targetMask, targetCount}
+        // - tokens        token IDs (BOS ... EOS)
+        // - responseStart index of the first assistant-response token
+        //                 (the first token after "gef :")
+        // - targetMask    targetMask[t] = 1 when predicting tokens[t + 1] from
+        //                 position t is trained/evaluated (assistant tokens + EOS).
+        //                 Prompt tokens are context only: they still go through
+        //                 the GRU forward and backward pass, but get no output loss.
+        // - targetCount   number of 1s in targetMask
+        //
+        // Each item may be {text:"user: hi. gef: hello!"}, {tokens:[...]},
+        // a raw ID array (all three auto-detect the "gef :" marker), or
+        // {prompt:"user: hi. gef:", response:"hello!"}. An explicit numeric
+        // `responseStart` on a {tokens}/{text} item overrides auto-detection.
+        // Multi-turn text trains every "gef :" turn, up to the next "user :".
         prepareSequenceDataset(dataset, vocabulary, model) {
             this.validateVocabulary(vocabulary);
 
@@ -2193,19 +2222,43 @@
 
             const sequences = new Array(dataset.length);
 
+            // Speaker markers. The assistant's name comes from the model identity.
+            const speakerName = (model.identity && typeof model.identity.name === "string")
+                ? (this.tokenize(model.identity.name)[0] || "gef")
+                : "gef";
+            const idMap = this.vocabularyMap(vocabulary);
+            const assistantID = idMap.has(speakerName) ? idMap.get(speakerName) : -1;
+            const userID = idMap.has("user") ? idMap.get("user") : -1;
+            const colonID = idMap.has(":") ? idMap.get(":") : -1;
+
             for (let sampleIndex = 0; sampleIndex < dataset.length; sampleIndex++) {
                 const sample = dataset[sampleIndex];
                 let tokenIDs;
+                let explicitStart = null;
 
                 if (Array.isArray(sample)) {
                     tokenIDs = sample.slice();
                 } else if (sample && typeof sample === "object") {
-                    if (Array.isArray(sample.tokens)) {
+                    if (typeof sample.prompt === "string" && typeof sample.response === "string") {
+                        const promptIDs = this.encodeTextToIDs(sample.prompt, vocabulary);
+                        promptIDs.pop(); // drop prompt EOS
+                        const responseIDs = this.encodeTextToIDs(sample.response, vocabulary);
+                        responseIDs.shift(); // drop response BOS (keeps final EOS)
+                        tokenIDs = promptIDs.concat(responseIDs);
+                        explicitStart = promptIDs.length;
+                    } else if (Array.isArray(sample.tokens)) {
                         tokenIDs = sample.tokens.slice();
                     } else if (typeof sample.text === "string") {
                         tokenIDs = this.encodeTextToIDs(sample.text, vocabulary);
                     } else {
                         throw new Error("Dataset example " + sampleIndex + " needs a tokens array or text string.");
+                    }
+
+                    if (explicitStart === null && sample.responseStart !== undefined) {
+                        if (!Number.isInteger(sample.responseStart) || sample.responseStart < 1) {
+                            throw new Error("Dataset example " + sampleIndex + " has an invalid responseStart.");
+                        }
+                        explicitStart = sample.responseStart;
                     }
                 } else {
                     throw new Error("Dataset example " + sampleIndex + " is invalid.");
@@ -2234,15 +2287,70 @@
                     }
                 }
 
-                sequences[sampleIndex] = tokenIDs;
+                // Build the assistant-only target mask.
+                // Target index p (the token being predicted) is trained when
+                // it is inside an assistant response; position t = p - 1.
+                const T = tokenIDs.length - 1;
+                const targetMask = new Uint8Array(T);
+                let responseStart = -1;
+
+                if (explicitStart !== null) {
+                    if (explicitStart >= tokenIDs.length) {
+                        throw new Error("Dataset example " + sampleIndex + ": responseStart is past the end of the example.");
+                    }
+                    responseStart = explicitStart;
+                    for (let p = explicitStart; p <= T; p++) targetMask[p - 1] = 1;
+                } else {
+                    let inResponse = false;
+
+                    for (let p = 1; p <= T; p++) {
+                        // A speaker marker is "name" followed by ":". The marker
+                        // tokens themselves are prompt/context, not targets.
+                        if (p + 1 <= T &&
+                            tokenIDs[p + 1] === colonID && colonID !== -1) {
+                            if (tokenIDs[p] === assistantID && assistantID !== -1) {
+                                inResponse = true;
+                                p += 1; // skip the colon
+                                if (responseStart === -1) responseStart = p + 1;
+                                continue;
+                            }
+                            if (tokenIDs[p] === userID && userID !== -1) {
+                                inResponse = false;
+                                p += 1;
+                                continue;
+                            }
+                        }
+
+                        if (inResponse) targetMask[p - 1] = 1;
+                    }
+                }
+
+                let targetCount = 0;
+                for (let t = 0; t < T; t++) targetCount += targetMask[t];
+
+                if (responseStart === -1 || targetCount === 0) {
+                    throw new Error(
+                        "Dataset example " + sampleIndex + " has no assistant response to train on. " +
+                        "Use the form \"user: ... " + speakerName + ": ...\", or give a " +
+                        "{prompt, response} pair or an explicit responseStart."
+                    );
+                }
+
+                sequences[sampleIndex] = {
+                    tokens: tokenIDs,
+                    responseStart,
+                    targetMask,
+                    targetCount
+                };
             }
 
             return sequences;
         }
 
         // Cross-entropy for one sequence using flat parameters (no changes made).
-        evaluateSequenceFlat(f, tokenIDs, ws, logits) {
-            return this.runGeneratorSync(this.evaluateSequenceGen(f, tokenIDs, ws, logits, null));
+        // `mask` (optional) restricts the loss to assistant targets.
+        evaluateSequenceFlat(f, tokenIDs, ws, logits, mask) {
+            return this.runGeneratorSync(this.evaluateSequenceGen(f, tokenIDs, ws, logits, null, mask));
         }
 
         // Runs a resumable job to completion without yielding.
@@ -2267,11 +2375,20 @@
 
         // Resumable evaluation: yields (a signal, not a value) once ~20 ms of
         // work has built up, so even a 512-token sequence cannot block the page.
-        *evaluateSequenceGen(f, tokenIDs, ws, logits, clock) {
-            const count = tokenIDs.length - 1;
+        // With a `mask`, only masked targets count toward the loss, which is
+        // averaged over the masked tokens. The GRU still runs over every token.
+        *evaluateSequenceGen(f, tokenIDs, ws, logits, clock, mask) {
+            const T = tokenIDs.length - 1;
+            let count = T;
             let totalLoss = 0;
 
-            for (let t = 0; t < count; t++) {
+            if (mask) {
+                count = 0;
+                for (let t = 0; t < T; t++) count += mask[t];
+                if (count === 0) return 0;
+            }
+
+            for (let t = 0; t < T; t++) {
                 if (clock && now() - clock.last >= 20) yield;
                 this.gruStepFlat(
                     f, tokenIDs[t],
@@ -2279,6 +2396,7 @@
                     t === 0 ? 0 : (t - 1) * f.H,
                     ws, t
                 );
+                if (mask && !mask[t]) continue;
                 this.logitsFlat(f, ws.Hs, t * f.H, logits);
                 totalLoss += this.crossEntropyFromLogits(logits, f.V, tokenIDs[t + 1]);
             }
@@ -2332,18 +2450,31 @@
         }
 
         // One sequence of truncated BPTT on flat parameters. Returns mean loss.
-        trainSequenceFlat(f, tokenIDs, learningRate, bpttLength, s) {
+        trainSequenceFlat(f, tokenIDs, learningRate, bpttLength, s, mask) {
             return this.runGeneratorSync(
-                this.trainSequenceGen(f, tokenIDs, learningRate, bpttLength, s, null)
+                this.trainSequenceGen(f, tokenIDs, learningRate, bpttLength, s, null, mask)
             );
         }
 
         // Resumable version: yields a signal every ~20 ms of work (checked once
         // per time step in both the forward and backward passes). The final
         // parameter update is O(parameters) and runs without a break.
-        *trainSequenceGen(f, tokenIDs, learningRate, bpttLength, s, clock) {
+        //
+        // `mask` (optional, length T): mask[t] = 1 means "predicting
+        // tokenIDs[t + 1] is part of the loss". Unmasked positions (the user's
+        // prompt) get no output-layer loss/gradient, but the GRU forward pass
+        // and recurrent backpropagation still run through them, so the prompt
+        // still shapes the hidden state and receives gradient from later
+        // assistant tokens. Loss is averaged over masked targets only.
+        *trainSequenceGen(f, tokenIDs, learningRate, bpttLength, s, clock, mask) {
             const V = f.V, E = f.E, H = f.H;
             const T = tokenIDs.length - 1;
+            let targetCount = T;
+            if (mask) {
+                targetCount = 0;
+                for (let t = 0; t < T; t++) targetCount += mask[t];
+                if (targetCount === 0) return 0;
+            }
             const ws = s.ws;
             const Hs = ws.Hs, Z = ws.Z, R = ws.R, N = ws.N, RH = ws.RH, zero = ws.zero;
             const emb = f.emb, uW = f.uW, uR = f.uR, rW = f.rW, rR = f.rR;
@@ -2385,14 +2516,18 @@
                     const targetID = tokenIDs[t + 1];
                     const eo = tok * E;
 
-                    this.logitsFlat(f, Hs, base, logits);
-                    this.softmaxFlat(logits, probs, V);
-                    totalLoss -= Math.log(Math.max(probs[targetID], 1e-12));
-
                     for (let h = 0; h < H; h++) hg[h] = fut[h];
 
-                    // Output layer: gradients + gradient flowing into the hidden state.
-                    for (let token = 0; token < V; token++) {
+                    // Output layer: only for assistant targets. Prompt positions
+                    // skip this block but keep backpropagating through the GRU.
+                    const trainsHere = !mask || mask[t] === 1;
+                    if (trainsHere) {
+                        this.logitsFlat(f, Hs, base, logits);
+                        this.softmaxFlat(logits, probs, V);
+                        totalLoss -= Math.log(Math.max(probs[targetID], 1e-12));
+                    }
+
+                    for (let token = 0; trainsHere && token < V; token++) {
                         if (token === 0 || token === 2) continue;
 
                         const delta = probs[token] - (token === targetID ? 1 : 0);
@@ -2495,8 +2630,8 @@
                 windowEnd = windowStart;
             }
 
-            // Average gradients and clip them before applying updates.
-            const scale = 1 / T;
+            // Average gradients over trained (assistant) tokens, then clip.
+            const scale = 1 / targetCount;
 
             this.applyClippedUpdate(f.uW, gUW, learningRate, scale);
             this.applyClippedUpdate(f.uR, gUR, learningRate, scale);
@@ -2531,7 +2666,7 @@
             s.fut = fut;
             s.prevG = prevG;
 
-            return totalLoss / T;
+            return totalLoss / targetCount;
         }
 
         // Trains one sequence with truncated backpropagation through time (BPTT).
@@ -2575,8 +2710,8 @@
             let totalTrainingTokens = 0;
             let maxSteps = 1;
             for (const sequence of sequences) {
-                totalTrainingTokens += sequence.length - 1;
-                if (sequence.length - 1 > maxSteps) maxSteps = sequence.length - 1;
+                totalTrainingTokens += sequence.targetCount;
+                if (sequence.tokens.length - 1 > maxSteps) maxSteps = sequence.tokens.length - 1;
             }
 
             const estimatedOperations = totalTrainingTokens * epochs *
@@ -2622,7 +2757,7 @@
                 let total = 0;
                 for (let i = 0; i < sequences.length; i++) {
                     total += await this.runGenerator(
-                        this.evaluateSequenceGen(flat, sequences[i], state.ws, state.logits, clock),
+                        this.evaluateSequenceGen(flat, sequences[i].tokens, state.ws, state.logits, clock, sequences[i].targetMask),
                         clock
                     );
                     await this.maybeYield(clock);
@@ -2656,13 +2791,17 @@
                 let updateLoss = 0;
                 const trainMark = phaseStart();
 
-                for (let sequenceIndex = 0; sequenceIndex < sequences.length; sequenceIndex++) {
+                // Fresh random order every epoch (Fisher-Yates).
+                // For reproducible benchmarks pass this.seededRandom(seed) here.
+                const order = this.shuffleArray(sequences.map((_, index) => index));
+
+                for (const sequenceIndex of order) {
                     const sequence = sequences[sequenceIndex];
                     updateLoss += await this.runGenerator(
-                        this.trainSequenceGen(flat, sequence, learningRate, bpttLength, state, clock),
+                        this.trainSequenceGen(flat, sequence.tokens, learningRate, bpttLength, state, clock, sequence.targetMask),
                         clock
                     );
-                    tokensTrained += sequence.length - 1;
+                    tokensTrained += sequence.targetCount;
 
                     await this.maybeYield(clock);
                 }
@@ -2819,7 +2958,7 @@
 
             let maxSteps = 1;
             for (const sequence of sequences) {
-                if (sequence.length - 1 > maxSteps) maxSteps = sequence.length - 1;
+                if (sequence.tokens.length - 1 > maxSteps) maxSteps = sequence.tokens.length - 1;
             }
 
             const ws = this.createStepBuffers(H, maxSteps);
@@ -2828,8 +2967,11 @@
             let tokens = 0, totalLoss = 0, top1 = 0, top5 = 0, unknownTargets = 0;
 
             for (let s = 0; s < sequences.length; s++) {
-                const sequence = sequences[s];
+                const sequence = sequences[s].tokens;
+                const mask = sequences[s].targetMask;
 
+                // Assistant-only metrics: the GRU runs over every token, but
+                // only assistant targets (and EOS) are scored.
                 for (let t = 0; t < sequence.length - 1; t++) {
                     this.gruStepFlat(
                         f, sequence[t],
@@ -2837,6 +2979,7 @@
                         t === 0 ? 0 : (t - 1) * H,
                         ws, t
                     );
+                    if (!mask[t]) continue;
                     this.logitsFlat(f, ws.Hs, t * H, logits);
 
                     const target = sequence[t + 1];
