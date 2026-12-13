@@ -2421,10 +2421,16 @@
         }
 
         // Gradient buffers + scratch space for flat BPTT training.
-        createTrainingState(f, maxSteps) {
+        // `options`: {optimizer: "adam" | "sgd", maxGradNorm, adamState}
+        createTrainingState(f, maxSteps, options) {
             const V = f.V, E = f.E, H = f.H;
+            const opts = options || {};
+            const optimizer = opts.optimizer === "sgd" ? "sgd" : "adam";
 
             return {
+                optimizer,
+                maxGradNorm: Number.isFinite(opts.maxGradNorm) && opts.maxGradNorm > 0 ? opts.maxGradNorm : 1,
+                adam: optimizer === "adam" ? (opts.adamState || this.createAdamState(f)) : null,
                 ws: this.createStepBuffers(H, maxSteps),
                 logits: new Float64Array(V),
                 probs: new Float64Array(V),
@@ -2448,7 +2454,139 @@
             };
         }
 
+        // --------------------------------------------------
+        // Adam optimizer
+        // --------------------------------------------------
+
+        get adamParameterNames() {
+            return ["emb", "uW", "uR", "uB", "rW", "rR", "rB", "cW", "cR", "cB", "oW", "oB"];
+        }
+
+        // Fresh Adam state: first moment m, second moment v, step counter.
+        createAdamState(f) {
+            const m = {}, v = {};
+            for (const name of this.adamParameterNames) {
+                m[name] = new Float64Array(f[name].length);
+                v[name] = new Float64Array(f[name].length);
+            }
+            return {step: 0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8, m, v};
+        }
+
+        // Plain-JSON form, stored on the model so training can resume with
+        // its accumulated momentum.
+        serializeAdamState(state) {
+            const m = {}, v = {};
+            for (const name of this.adamParameterNames) {
+                m[name] = Array.from(state.m[name]);
+                v[name] = Array.from(state.v[name]);
+            }
+            return {
+                type: "adam", step: state.step,
+                beta1: state.beta1, beta2: state.beta2, epsilon: state.epsilon,
+                m, v
+            };
+        }
+
+        // Returns a usable Adam state for `f` from saved data, or null when
+        // there is none or its shapes no longer match (e.g. vocabulary grew).
+        restoreAdamState(saved, f) {
+            if (!saved || saved.type !== "adam" || !Number.isInteger(saved.step) || saved.step < 0 ||
+                !saved.m || !saved.v) return null;
+
+            const state = this.createAdamState(f);
+            state.step = saved.step;
+            if (Number.isFinite(saved.beta1)) state.beta1 = saved.beta1;
+            if (Number.isFinite(saved.beta2)) state.beta2 = saved.beta2;
+            if (Number.isFinite(saved.epsilon)) state.epsilon = saved.epsilon;
+
+            for (const name of this.adamParameterNames) {
+                const m = saved.m[name], v = saved.v[name];
+                if (!Array.isArray(m) || !Array.isArray(v) ||
+                    m.length !== f[name].length || v.length !== f[name].length) return null;
+                for (let i = 0; i < m.length; i++) {
+                    if (!Number.isFinite(m[i]) || !Number.isFinite(v[i]) || v[i] < 0) return null;
+                    state.m[name][i] = m[i];
+                    state.v[name][i] = v[i];
+                }
+            }
+
+            return state;
+        }
+
+        // One Adam step on the gradients the sequence just produced.
+        // Gradients are the sum over assistant targets; `scale` (1/targets)
+        // turns them into the mean-loss gradient. The whole gradient is
+        // clipped by its global L2 norm, then every parameter takes an
+        // Adam update. Gradient buffers are cleared as they are consumed.
+        // Embeddings are updated lazily: only rows seen in this sequence
+        // move (sparse Adam); other rows keep their moments untouched.
+        applyAdamStep(f, s, learningRate, scale) {
+            const adam = s.adam;
+            const dense = [
+                ["uW", s.gUW], ["uR", s.gUR], ["uB", s.gUB],
+                ["rW", s.gRW], ["rR", s.gRR], ["rB", s.gRB],
+                ["cW", s.gCW], ["cR", s.gCR], ["cB", s.gCB],
+                ["oW", s.gO], ["oB", s.gOB]
+            ];
+            const E = f.E;
+
+            let sumSquares = 0;
+            for (const [, g] of dense) {
+                for (let i = 0; i < g.length; i++) sumSquares += g[i] * g[i];
+            }
+            for (let k = 0; k < s.touchedList.length; k++) {
+                const o = s.touchedList[k] * E;
+                for (let e = 0; e < E; e++) {
+                    const g = s.gEmb[o + e];
+                    sumSquares += g * g;
+                }
+            }
+
+            const norm = Math.sqrt(sumSquares) * scale;
+            const clip = norm > s.maxGradNorm ? s.maxGradNorm / norm : 1;
+            const factor = scale * clip;
+
+            adam.step++;
+            const b1 = adam.beta1, b2 = adam.beta2, eps = adam.epsilon;
+            const c1 = 1 - Math.pow(b1, adam.step);
+            const c2 = 1 - Math.pow(b2, adam.step);
+            const stepSize = learningRate / c1;
+            const invC2 = 1 / c2;
+
+            const update = (param, grad, m, v, i) => {
+                const g = grad[i] * factor;
+                const mi = b1 * m[i] + (1 - b1) * g;
+                const vi = b2 * v[i] + (1 - b2) * g * g;
+                m[i] = mi;
+                v[i] = vi;
+                param[i] -= stepSize * mi / (Math.sqrt(vi * invC2) + eps);
+            };
+
+            for (const [name, g] of dense) {
+                const param = f[name], m = adam.m[name], v = adam.v[name];
+                for (let i = 0; i < param.length; i++) {
+                    update(param, g, m, v, i);
+                    g[i] = 0;
+                }
+            }
+
+            const embM = adam.m.emb, embV = adam.v.emb;
+            for (let k = 0; k < s.touchedList.length; k++) {
+                const tokenID = s.touchedList[k];
+                const o = tokenID * E;
+                for (let e = 0; e < E; e++) {
+                    update(f.emb, s.gEmb, embM, embV, o + e);
+                    s.gEmb[o + e] = 0;
+                }
+                s.touched[tokenID] = 0;
+            }
+            s.touchedList.length = 0;
+
+            return norm;
+        }
+
         // param -= lr * clip(grad * scale); gradient is cleared as it goes.
+        // (Legacy SGD update, kept for comparison and for the gradient checker.)
         applyClippedUpdate(param, grad, learningRate, scale) {
             for (let i = 0; i < param.length; i++) {
                 let v = grad[i] * scale;
@@ -2642,32 +2780,36 @@
             // Average gradients over trained (assistant) tokens, then clip.
             const scale = 1 / targetCount;
 
-            this.applyClippedUpdate(f.uW, gUW, learningRate, scale);
-            this.applyClippedUpdate(f.uR, gUR, learningRate, scale);
-            this.applyClippedUpdate(f.uB, gUB, learningRate, scale);
-            this.applyClippedUpdate(f.rW, gRW, learningRate, scale);
-            this.applyClippedUpdate(f.rR, gRR, learningRate, scale);
-            this.applyClippedUpdate(f.rB, gRB, learningRate, scale);
-            this.applyClippedUpdate(f.cW, gCW, learningRate, scale);
-            this.applyClippedUpdate(f.cR, gCR, learningRate, scale);
-            this.applyClippedUpdate(f.cB, gCB, learningRate, scale);
-            this.applyClippedUpdate(f.oW, gO, learningRate, scale);
-            this.applyClippedUpdate(f.oB, gOB, learningRate, scale);
+            if (s.optimizer === "adam") {
+                s.lastGradNorm = this.applyAdamStep(f, s, learningRate, scale);
+            } else {
+                this.applyClippedUpdate(f.uW, gUW, learningRate, scale);
+                this.applyClippedUpdate(f.uR, gUR, learningRate, scale);
+                this.applyClippedUpdate(f.uB, gUB, learningRate, scale);
+                this.applyClippedUpdate(f.rW, gRW, learningRate, scale);
+                this.applyClippedUpdate(f.rR, gRR, learningRate, scale);
+                this.applyClippedUpdate(f.rB, gRB, learningRate, scale);
+                this.applyClippedUpdate(f.cW, gCW, learningRate, scale);
+                this.applyClippedUpdate(f.cR, gCR, learningRate, scale);
+                this.applyClippedUpdate(f.cB, gCB, learningRate, scale);
+                this.applyClippedUpdate(f.oW, gO, learningRate, scale);
+                this.applyClippedUpdate(f.oB, gOB, learningRate, scale);
 
-            for (let i = 0; i < s.touchedList.length; i++) {
-                const tokenID = s.touchedList[i];
-                const o = tokenID * E;
+                for (let i = 0; i < s.touchedList.length; i++) {
+                    const tokenID = s.touchedList[i];
+                    const o = tokenID * E;
 
-                for (let e = 0; e < E; e++) {
-                    let v = gEmb[o + e] * scale;
-                    if (v > 5) v = 5; else if (v < -5) v = -5;
-                    emb[o + e] -= learningRate * v;
-                    gEmb[o + e] = 0;
+                    for (let e = 0; e < E; e++) {
+                        let v = gEmb[o + e] * scale;
+                        if (v > 5) v = 5; else if (v < -5) v = -5;
+                        emb[o + e] -= learningRate * v;
+                        gEmb[o + e] = 0;
+                    }
+
+                    s.touched[tokenID] = 0;
                 }
-
-                s.touched[tokenID] = 0;
+                s.touchedList.length = 0;
             }
-            s.touchedList.length = 0;
 
             for (let e = 0; e < E; e++) emb[e] = 0;
 
@@ -2684,7 +2826,7 @@
             this.validateSequenceModel(model);
 
             const f = this.flattenModel(model);
-            const state = this.createTrainingState(f, tokenIDs.length - 1);
+            const state = this.createTrainingState(f, tokenIDs.length - 1, {optimizer: "sgd"});
             const loss = this.trainSequenceFlat(f, tokenIDs, learningRate, bpttLength, state);
 
             this.writeFlatToModel(f, model);
@@ -2698,7 +2840,7 @@
         }
 
         // Trains a complete dataset over multiple epochs without locking the UI.
-        async trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength) {
+        async trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength, options) {
             this.validateSequenceModel(model);
 
             if (!Number.isInteger(epochs) || epochs < 1 || epochs > 10000) {
@@ -2732,7 +2874,17 @@
 
             // Work on a private flat copy; the input model is never modified.
             const flat = this.cloneFlat(this.getFlat(model));
-            const state = this.createTrainingState(flat, maxSteps);
+            // Optimizer: Adam by default. Saved Adam state on the model
+            // (model.optimizer) is reused so momentum carries across sessions.
+            const opts = options || {};
+            const optimizer = opts.optimizer === "sgd" ? "sgd" : "adam";
+            const restored = optimizer === "adam" ? this.restoreAdamState(model.optimizer, flat) : null;
+            const state = this.createTrainingState(flat, maxSteps, {
+                optimizer,
+                maxGradNorm: opts.maxGradNorm,
+                adamState: restored || undefined
+            });
+            const resumedAdam = !!restored;
             const clock = {last: now(), yielded: 0};
 
             // Phase timers. wall = real elapsed time, yieldWait = time spent
@@ -2860,6 +3012,11 @@
             trainedModel.identity = identity;
             trainedModel.tokens = model.tokens.slice();
             this.writeFlatToModel(flat, trainedModel);
+            if (state.adam) {
+                trainedModel.optimizer = this.serializeAdamState(state.adam);
+            } else {
+                delete trainedModel.optimizer;
+            }
 
             this.validateSequenceModel(trainedModel);
             phaseEnd(timings.modelBuild, buildMark);
@@ -2893,6 +3050,9 @@
                 bpttLength,
                 examplesTrained: sequences.length * epochs,
                 tokensTrained,
+                optimizer,
+                resumedAdam,
+                adamStep: state.adam ? state.adam.step : 0,
                 initialLoss,
                 finalLoss,
                 evaluationInterval,
@@ -2974,6 +3134,7 @@
             const logits = new Float64Array(V);
             const clock = {last: now(), yielded: 0};
             let tokens = 0, totalLoss = 0, top1 = 0, top5 = 0, unknownTargets = 0;
+            let startHits = 0;
 
             for (let s = 0; s < sequences.length; s++) {
                 const sequence = sequences[s].tokens;
@@ -3002,6 +3163,7 @@
                         if (logits[token] > targetScore) rank++;
                     }
 
+                    if (t + 1 === sequences[s].responseStart && rank === 0) startHits++;
                     if (rank === 0) top1++;
                     if (rank < 5) top5++;
                     if (target === 1) unknownTargets++;
@@ -3021,6 +3183,7 @@
                 perplexity: Math.exp(loss),
                 top1Accuracy: top1 / tokens,
                 top5Accuracy: top5 / tokens,
+                responseStartAccuracy: startHits / sequences.length,
                 unknownTargetRate: unknownTargets / tokens,
                 chanceLoss: Math.log(choices),
                 chanceTop1Accuracy: 1 / choices
@@ -3071,8 +3234,8 @@
         // throw-away model and a short masked sequence. GEF's real model is
         // never touched: everything runs on private copies.
         //
-        // The analytic gradient is recovered from one training step with a
-        // very small learning rate: (before - after) / lr equals
+        // The analytic gradient is recovered from one legacy-SGD training step
+        // (the gradient code is shared with Adam) with a very small learning rate: (before - after) / lr equals
         // the gradient as long as clipping (+/-5) did not engage, which is
         // checked and reported. BPTT is made exact (window >= sequence length).
         runGradientCheck(seed, samplesPerGroup, epsilon) {
@@ -3119,7 +3282,7 @@
 
             // Analytic gradients from one tiny training step.
             const stepped = this.cloneFlat(base);
-            const state = this.createTrainingState(stepped, T);
+            const state = this.createTrainingState(stepped, T, {optimizer: "sgd"});
             this.trainSequenceFlat(stepped, tokens, lr, T, state, mask);
 
             const results = [];
