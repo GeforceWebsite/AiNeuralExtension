@@ -16,6 +16,22 @@
     //   per step instead of scanning it for every vocabulary token.
     // - Dense-network dataset training updates weights in place and
     //   validates once per epoch instead of copying + validating per example.
+    // - GRU training engine (same math, same architecture/vocabulary/learning
+    //   behaviour; only the ORDER of floating-point additions changed):
+    //     * Output layer is computed for 4 time steps x 2 vocabulary rows at
+    //       once, so every output weight is loaded once per 4 positions
+    //       instead of once per position (forward scores, softmax gradient
+    //       and the hidden-state gradient).
+    //     * The output layer runs between the GRU forward and backward
+    //       passes (it only needs the stored hidden states), so the backward
+    //       loop just reads its result.
+    //     * GRU weight gradients are accumulated after backpropagation in
+    //       blocks of 4 time steps; the backward matrix-vector products are
+    //       blocked by 4 rows. Fewer reads/writes of the gradient matrices.
+    //     * Adam update loop has no per-element function call.
+    //     * Periodic evaluation / metrics use the same blocked output scores.
+    // - Set this.profileTraining = true (or pass {profile: true}) to print a
+    //   per-phase timing table after training.
     // =====================================================================
 
     const now = (typeof performance !== "undefined" && performance.now)
@@ -41,6 +57,11 @@
             this._vocabMaps = new WeakMap();
             this._vocabMatches = new WeakMap();
             this._channel = null;
+            this._blockBufs = new WeakMap();
+
+            // Set to true to print where training time goes (forward, output
+            // layer, GRU backward, weight gradients, optimizer).
+            this.profileTraining = false;
         }
 
         getInfo() {
@@ -1976,6 +1997,275 @@
             return -Math.log(Math.max(probability, 1e-12));
         }
 
+
+        // --------------------------------------------------
+        // Blocked output-layer kernels
+        // --------------------------------------------------
+        // Scratch space for scoring 4 positions at once (4 * V numbers),
+        // one per `logits` array so concurrent jobs never share it.
+        blockBufferFor(logits, V) {
+            let buffer = this._blockBufs.get(logits);
+
+            if (!buffer || buffer.length < 4 * V) {
+                buffer = new Float64Array(4 * V);
+                this._blockBufs.set(logits, buffer);
+            }
+
+            return buffer;
+        }
+
+        // Time steps that count toward the loss, in ascending order.
+        collectTargets(T, mask, count) {
+            const positions = new Int32Array(count);
+            let n = 0;
+
+            for (let t = 0; t < T; t++) {
+                if (!mask || mask[t] === 1) positions[n++] = t;
+            }
+
+            return positions;
+        }
+
+        // Output scores for 4 hidden states (Hs offsets b0..b3):
+        // buf[k * V + token] = outputBias + outputWeights . hidden_k.
+        // Every score is summed in the same order as logitsFlat(), so the
+        // numbers are bit-identical. PAD/BOS slots hold unused values.
+        scoresBlock4(f, Hs, b0, b1, b2, b3, buf) {
+            const V = f.V, H = f.H, oW = f.oW, oB = f.oB;
+            const V2 = 2 * V, V3 = 3 * V;
+            let t = 0;
+
+            for (; t + 1 < V; t += 2) {
+                const oa = t * H, ob = oa + H;
+                const ba = oB[t], bb = oB[t + 1];
+                let a0 = ba, a1 = ba, a2 = ba, a3 = ba;
+                let c0 = bb, c1 = bb, c2 = bb, c3 = bb;
+
+                for (let h = 0; h < H; h++) {
+                    const x0 = Hs[b0 + h], x1 = Hs[b1 + h], x2 = Hs[b2 + h], x3 = Hs[b3 + h];
+                    const wa = oW[oa + h], wb = oW[ob + h];
+                    a0 += wa * x0; a1 += wa * x1; a2 += wa * x2; a3 += wa * x3;
+                    c0 += wb * x0; c1 += wb * x1; c2 += wb * x2; c3 += wb * x3;
+                }
+
+                buf[t] = a0; buf[V + t] = a1; buf[V2 + t] = a2; buf[V3 + t] = a3;
+                buf[t + 1] = c0; buf[V + t + 1] = c1; buf[V2 + t + 1] = c2; buf[V3 + t + 1] = c3;
+            }
+
+            if (t < V) {
+                const o = t * H;
+                const bias = oB[t];
+                let a0 = bias, a1 = bias, a2 = bias, a3 = bias;
+
+                for (let h = 0; h < H; h++) {
+                    const w = oW[o + h];
+                    a0 += w * Hs[b0 + h]; a1 += w * Hs[b1 + h];
+                    a2 += w * Hs[b2 + h]; a3 += w * Hs[b3 + h];
+                }
+
+                buf[t] = a0; buf[V + t] = a1; buf[V2 + t] = a2; buf[V3 + t] = a3;
+            }
+        }
+
+        // Like crossEntropyFromLogits, but reads the scores at buf[off ...].
+        crossEntropyAt(buf, off, V, target) {
+            let maximum = -Infinity;
+
+            for (let i = 0; i < V; i++) {
+                if (i === 0 || i === 2) continue;
+                if (buf[off + i] > maximum) maximum = buf[off + i];
+            }
+
+            if (!Number.isFinite(maximum)) {
+                throw new Error("Model generated an invalid output score.");
+            }
+
+            let total = 0;
+
+            for (let i = 0; i < V; i++) {
+                if (i === 0 || i === 2) continue;
+                total += Math.exp(buf[off + i] - maximum);
+            }
+
+            if (!Number.isFinite(total) || total <= 0) {
+                throw new Error("Could not calculate output probabilities.");
+            }
+
+            const probability = Math.exp(buf[off + target] - maximum) * (1 / total);
+            return -Math.log(Math.max(probability, 1e-12));
+        }
+
+        // Turns the scores at buf[off ...] into the softmax gradient
+        // (probability - one-hot) in place. Returns the loss for `target`.
+        // Same arithmetic as softmaxFlat() followed by the loss.
+        softmaxDeltaInPlace(buf, off, V, target) {
+            let maximum = -Infinity;
+
+            for (let i = 0; i < V; i++) {
+                if (i === 0 || i === 2) continue;
+                if (buf[off + i] > maximum) maximum = buf[off + i];
+            }
+
+            if (!Number.isFinite(maximum)) {
+                throw new Error("Model generated an invalid output score.");
+            }
+
+            let total = 0;
+
+            for (let i = 0; i < V; i++) {
+                if (i === 0 || i === 2) {
+                    buf[off + i] = 0;
+                    continue;
+                }
+                const value = Math.exp(buf[off + i] - maximum);
+                buf[off + i] = value;
+                total += value;
+            }
+
+            if (!Number.isFinite(total) || total <= 0) {
+                throw new Error("Could not calculate output probabilities.");
+            }
+
+            const inverseTotal = 1 / total;
+            for (let i = 0; i < V; i++) buf[off + i] *= inverseTotal;
+
+            const loss = -Math.log(Math.max(buf[off + target], 1e-12));
+            buf[off + target] -= 1;
+            return loss;
+        }
+
+        // Output-layer backward pass for ONE position whose gradient is in
+        // buf[0 .. V): adds to gO / gOB and to dhOut (gradient on the hidden
+        // state, stored at the same offset as the state in Hs).
+        outputGradBlock1(f, s, Hs, b, buf) {
+            const V = f.V, H = f.H, oW = f.oW;
+            const gO = s.gO, gOB = s.gOB, dh = s.dhOut;
+
+            for (let token = 0; token < V; token++) {
+                if (token === 0 || token === 2) continue;
+
+                const d = buf[token];
+                if (d === 0) continue;
+
+                gOB[token] += d;
+                const o = token * H;
+
+                for (let h = 0; h < H; h++) {
+                    gO[o + h] += d * Hs[b + h];
+                    dh[b + h] += oW[o + h] * d;
+                }
+            }
+        }
+
+        // Same as outputGradBlock1 for 4 positions at once, two vocabulary
+        // rows per pass. PAD/BOS rows have gradient 0, so they add nothing.
+        outputGradBlock4(f, s, Hs, b0, b1, b2, b3, buf) {
+            const V = f.V, H = f.H, oW = f.oW;
+            const gO = s.gO, gOB = s.gOB, dh = s.dhOut;
+            const V2 = 2 * V, V3 = 3 * V;
+            let t = 0;
+
+            for (; t + 1 < V; t += 2) {
+                const a0 = buf[t], a1 = buf[V + t], a2 = buf[V2 + t], a3 = buf[V3 + t];
+                const c0 = buf[t + 1], c1 = buf[V + t + 1], c2 = buf[V2 + t + 1], c3 = buf[V3 + t + 1];
+
+                gOB[t] = gOB[t] + a0 + a1 + a2 + a3;
+                gOB[t + 1] = gOB[t + 1] + c0 + c1 + c2 + c3;
+
+                const oa = t * H, ob = oa + H;
+
+                for (let h = 0; h < H; h++) {
+                    const x0 = Hs[b0 + h], x1 = Hs[b1 + h], x2 = Hs[b2 + h], x3 = Hs[b3 + h];
+                    const wa = oW[oa + h], wb = oW[ob + h];
+
+                    gO[oa + h] += a0 * x0 + a1 * x1 + a2 * x2 + a3 * x3;
+                    gO[ob + h] += c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3;
+
+                    dh[b0 + h] += wa * a0 + wb * c0;
+                    dh[b1 + h] += wa * a1 + wb * c1;
+                    dh[b2 + h] += wa * a2 + wb * c2;
+                    dh[b3 + h] += wa * a3 + wb * c3;
+                }
+            }
+
+            if (t < V) {
+                const a0 = buf[t], a1 = buf[V + t], a2 = buf[V2 + t], a3 = buf[V3 + t];
+                gOB[t] = gOB[t] + a0 + a1 + a2 + a3;
+                const o = t * H;
+
+                for (let h = 0; h < H; h++) {
+                    const w = oW[o + h];
+                    gO[o + h] += a0 * Hs[b0 + h] + a1 * Hs[b1 + h] + a2 * Hs[b2 + h] + a3 * Hs[b3 + h];
+                    dh[b0 + h] += w * a0; dh[b1 + h] += w * a1;
+                    dh[b2 + h] += w * a2; dh[b3 + h] += w * a3;
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // Deferred GRU weight gradients
+        // --------------------------------------------------
+        // Adds the recurrent-matrix gradients of time steps t .. t+n-1
+        // (n <= 4, t >= 1). gate*pre[t][h] x previous hidden state [j].
+        // Missing steps point at an all-zero gate slot and add exactly 0.
+        recurrentGradBlock(s, Hs, RH, H, t, n) {
+            const GU = s.GU, GR = s.GR, GC = s.GC;
+            const gUR = s.gUR, gRR = s.gRR, gCR = s.gCR;
+            const zeroSlot = s.zeroSlot;
+
+            const g0 = t * H, p0 = (t - 1) * H;
+            const g1 = n > 1 ? (t + 1) * H : zeroSlot, p1 = n > 1 ? t * H : 0;
+            const g2 = n > 2 ? (t + 2) * H : zeroSlot, p2 = n > 2 ? (t + 1) * H : 0;
+            const g3 = n > 3 ? (t + 3) * H : zeroSlot, p3 = n > 3 ? (t + 2) * H : 0;
+            const q1 = n > 1 ? g1 : 0, q2 = n > 2 ? g2 : 0, q3 = n > 3 ? g3 : 0;
+
+            for (let h = 0; h < H; h++) {
+                const u0 = GU[g0 + h], u1 = GU[g1 + h], u2 = GU[g2 + h], u3 = GU[g3 + h];
+                const r0 = GR[g0 + h], r1 = GR[g1 + h], r2 = GR[g2 + h], r3 = GR[g3 + h];
+                const c0 = GC[g0 + h], c1 = GC[g1 + h], c2 = GC[g2 + h], c3 = GC[g3 + h];
+                const wh = h * H;
+
+                for (let j = 0; j < H; j++) {
+                    const x0 = Hs[p0 + j], x1 = Hs[p1 + j], x2 = Hs[p2 + j], x3 = Hs[p3 + j];
+                    gUR[wh + j] += u0 * x0 + u1 * x1 + u2 * x2 + u3 * x3;
+                    gRR[wh + j] += r0 * x0 + r1 * x1 + r2 * x2 + r3 * x3;
+                    gCR[wh + j] += c0 * RH[g0 + j] + c1 * RH[q1 + j] + c2 * RH[q2 + j] + c3 * RH[q3 + j];
+                }
+            }
+        }
+
+        // Adds the input-matrix gradients for up to 4 steps listed in
+        // steps[i ..], each of which has a real (non-PAD) input token.
+        inputGradBlock(s, f, tokenIDs, steps, i, n) {
+            const H = f.H, E = f.E, emb = f.emb;
+            const GU = s.GU, GR = s.GR, GC = s.GC;
+            const gUW = s.gUW, gRW = s.gRW, gCW = s.gCW;
+            const zeroSlot = s.zeroSlot;
+
+            const t0 = steps[i];
+            const g0 = t0 * H, e0 = tokenIDs[t0] * E;
+            let g1 = zeroSlot, g2 = zeroSlot, g3 = zeroSlot;
+            let e1 = 0, e2 = 0, e3 = 0;
+
+            if (n > 1) { const t = steps[i + 1]; g1 = t * H; e1 = tokenIDs[t] * E; }
+            if (n > 2) { const t = steps[i + 2]; g2 = t * H; e2 = tokenIDs[t] * E; }
+            if (n > 3) { const t = steps[i + 3]; g3 = t * H; e3 = tokenIDs[t] * E; }
+
+            for (let h = 0; h < H; h++) {
+                const u0 = GU[g0 + h], u1 = GU[g1 + h], u2 = GU[g2 + h], u3 = GU[g3 + h];
+                const r0 = GR[g0 + h], r1 = GR[g1 + h], r2 = GR[g2 + h], r3 = GR[g3 + h];
+                const c0 = GC[g0 + h], c1 = GC[g1 + h], c2 = GC[g2 + h], c3 = GC[g3 + h];
+                const we = h * E;
+
+                for (let e = 0; e < E; e++) {
+                    const x0 = emb[e0 + e], x1 = emb[e1 + e], x2 = emb[e2 + e], x3 = emb[e3 + e];
+                    gUW[we + e] += u0 * x0 + u1 * x1 + u2 * x2 + u3 * x3;
+                    gRW[we + e] += r0 * x0 + r1 * x1 + r2 * x2 + r3 * x3;
+                    gCW[we + e] += c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3;
+                }
+            }
+        }
+
         // Creates a GRU from the supplied vocabulary and embedding table.
         initializeSequenceModel(vocabulary, embeddingTable, hiddenSize, seed) {
             this.validateVocabulary(vocabulary);
@@ -2421,6 +2711,7 @@
         // averaged over the masked tokens. The GRU still runs over every token.
         *evaluateSequenceGen(f, tokenIDs, ws, logits, clock, mask) {
             const T = tokenIDs.length - 1;
+            const H = f.H, V = f.V;
             let count = T;
             let totalLoss = 0;
 
@@ -2435,12 +2726,31 @@
                 this.gruStepFlat(
                     f, tokenIDs[t],
                     t === 0 ? ws.zero : ws.Hs,
-                    t === 0 ? 0 : (t - 1) * f.H,
+                    t === 0 ? 0 : (t - 1) * H,
                     ws, t
                 );
-                if (mask && !mask[t]) continue;
-                this.logitsFlat(f, ws.Hs, t * f.H, logits);
-                totalLoss += this.crossEntropyFromLogits(logits, f.V, tokenIDs[t + 1]);
+            }
+
+            // Scores for 4 assistant positions at a time (same numbers as
+            // scoring them one by one, with far fewer weight reloads).
+            const buf = this.blockBufferFor(logits, V);
+            const targets = this.collectTargets(T, mask, count);
+            let g = 0;
+
+            for (; g + 4 <= count; g += 4) {
+                if (clock && now() - clock.last >= 20) yield;
+                const t0 = targets[g], t1 = targets[g + 1], t2 = targets[g + 2], t3 = targets[g + 3];
+                this.scoresBlock4(f, ws.Hs, t0 * H, t1 * H, t2 * H, t3 * H, buf);
+                totalLoss += this.crossEntropyAt(buf, 0, V, tokenIDs[t0 + 1]);
+                totalLoss += this.crossEntropyAt(buf, V, V, tokenIDs[t1 + 1]);
+                totalLoss += this.crossEntropyAt(buf, 2 * V, V, tokenIDs[t2 + 1]);
+                totalLoss += this.crossEntropyAt(buf, 3 * V, V, tokenIDs[t3 + 1]);
+            }
+
+            for (; g < count; g++) {
+                const t = targets[g];
+                this.logitsFlat(f, ws.Hs, t * H, buf);
+                totalLoss += this.crossEntropyAt(buf, 0, V, tokenIDs[t + 1]);
             }
 
             return totalLoss / count;
@@ -2467,6 +2777,21 @@
                 ws: this.createStepBuffers(H, maxSteps),
                 logits: new Float64Array(V),
                 probs: new Float64Array(V),
+
+                // Output-layer gradient on each hidden state, the gate
+                // gradients of every step (for deferred weight gradients;
+                // the extra last slot stays zero), and index scratch.
+                dhOut: new Float64Array(maxSteps * H),
+                GU: new Float64Array((maxSteps + 1) * H),
+                GR: new Float64Array((maxSteps + 1) * H),
+                GC: new Float64Array((maxSteps + 1) * H),
+                zeroSlot: maxSteps * H,
+                outPos: new Int32Array(maxSteps),
+                inputSteps: new Int32Array(maxSteps),
+                prof: opts.profile ? {
+                    forward: 0, output: 0, backward: 0, weightGrad: 0, optimizer: 0,
+                    sequences: 0, positions: 0, targets: 0
+                } : null,
 
                 gUW: new Float64Array(H * E), gUR: new Float64Array(H * H), gUB: new Float64Array(H),
                 gRW: new Float64Array(H * E), gRR: new Float64Array(H * H), gRB: new Float64Array(H),
@@ -2556,16 +2881,21 @@
         applyAdamStep(f, s, learningRate, scale) {
             const adam = s.adam;
             const dense = [
-                ["uW", s.gUW], ["uR", s.gUR], ["uB", s.gUB],
-                ["rW", s.gRW], ["rR", s.gRR], ["rB", s.gRB],
-                ["cW", s.gCW], ["cR", s.gCR], ["cB", s.gCB],
-                ["oW", s.gO], ["oB", s.gOB]
+                [f.uW, s.gUW, adam.m.uW, adam.v.uW], [f.uR, s.gUR, adam.m.uR, adam.v.uR],
+                [f.uB, s.gUB, adam.m.uB, adam.v.uB],
+                [f.rW, s.gRW, adam.m.rW, adam.v.rW], [f.rR, s.gRR, adam.m.rR, adam.v.rR],
+                [f.rB, s.gRB, adam.m.rB, adam.v.rB],
+                [f.cW, s.gCW, adam.m.cW, adam.v.cW], [f.cR, s.gCR, adam.m.cR, adam.v.cR],
+                [f.cB, s.gCB, adam.m.cB, adam.v.cB],
+                [f.oW, s.gO, adam.m.oW, adam.v.oW], [f.oB, s.gOB, adam.m.oB, adam.v.oB]
             ];
             const E = f.E;
 
             let sumSquares = 0;
-            for (const [, g] of dense) {
-                for (let i = 0; i < g.length; i++) sumSquares += g[i] * g[i];
+            for (let k = 0; k < dense.length; k++) {
+                const g = dense[k][1];
+                const n = g.length;
+                for (let i = 0; i < n; i++) sumSquares += g[i] * g[i];
             }
             for (let k = 0; k < s.touchedList.length; k++) {
                 const o = s.touchedList[k] * E;
@@ -2581,35 +2911,43 @@
 
             adam.step++;
             const b1 = adam.beta1, b2 = adam.beta2, eps = adam.epsilon;
+            const omb1 = 1 - b1, omb2 = 1 - b2;
             const c1 = 1 - Math.pow(b1, adam.step);
             const c2 = 1 - Math.pow(b2, adam.step);
             const stepSize = learningRate / c1;
             const invC2 = 1 / c2;
 
-            const update = (param, grad, m, v, i) => {
-                const g = grad[i] * factor;
-                const mi = b1 * m[i] + (1 - b1) * g;
-                const vi = b2 * v[i] + (1 - b2) * g * g;
-                m[i] = mi;
-                v[i] = vi;
-                param[i] -= stepSize * mi / (Math.sqrt(vi * invC2) + eps);
-            };
+            // Identical arithmetic to the previous per-element helper, written
+            // as plain loops so the engine can keep everything in registers.
+            for (let k = 0; k < dense.length; k++) {
+                const param = dense[k][0], grad = dense[k][1];
+                const m = dense[k][2], v = dense[k][3];
+                const n = param.length;
 
-            for (const [name, g] of dense) {
-                const param = f[name], m = adam.m[name], v = adam.v[name];
-                for (let i = 0; i < param.length; i++) {
-                    update(param, g, m, v, i);
-                    g[i] = 0;
+                for (let i = 0; i < n; i++) {
+                    const g = grad[i] * factor;
+                    const mi = b1 * m[i] + omb1 * g;
+                    const vi = b2 * v[i] + omb2 * g * g;
+                    m[i] = mi;
+                    v[i] = vi;
+                    param[i] -= stepSize * mi / (Math.sqrt(vi * invC2) + eps);
+                    grad[i] = 0;
                 }
             }
 
-            const embM = adam.m.emb, embV = adam.v.emb;
+            const emb = f.emb, gEmb = s.gEmb, embM = adam.m.emb, embV = adam.v.emb;
             for (let k = 0; k < s.touchedList.length; k++) {
                 const tokenID = s.touchedList[k];
                 const o = tokenID * E;
                 for (let e = 0; e < E; e++) {
-                    update(f.emb, s.gEmb, embM, embV, o + e);
-                    s.gEmb[o + e] = 0;
+                    const i = o + e;
+                    const g = gEmb[i] * factor;
+                    const mi = b1 * embM[i] + omb1 * g;
+                    const vi = b2 * embV[i] + omb2 * g * g;
+                    embM[i] = mi;
+                    embV[i] = vi;
+                    emb[i] -= stepSize * mi / (Math.sqrt(vi * invC2) + eps);
+                    gEmb[i] = 0;
                 }
                 s.touched[tokenID] = 0;
             }
@@ -2658,15 +2996,34 @@
             const ws = s.ws;
             const Hs = ws.Hs, Z = ws.Z, R = ws.R, N = ws.N, RH = ws.RH, zero = ws.zero;
             const emb = f.emb, uW = f.uW, uR = f.uR, rW = f.rW, rR = f.rR;
-            const cW = f.cW, cR = f.cR, oW = f.oW;
+            const cW = f.cW, cR = f.cR;
             const gUW = s.gUW, gUR = s.gUR, gUB = s.gUB;
             const gRW = s.gRW, gRR = s.gRR, gRB = s.gRB;
             const gCW = s.gCW, gCR = s.gCR, gCB = s.gCB;
-            const gO = s.gO, gOB = s.gOB, gEmb = s.gEmb;
-            const logits = s.logits, probs = s.probs;
+            const gEmb = s.gEmb;
+            const GU = s.GU, GR = s.GR, GC = s.GC, dhOut = s.dhOut;
+            const logits = s.logits;
             const hg = s.hg, upre = s.upre, rpre = s.rpre, cpre = s.cpre;
             const crg = s.crg, eg = s.eg;
             let fut = s.fut, prevG = s.prevG;
+
+            // Optional per-phase timing (browser wait is subtracted).
+            const prof = s.prof;
+            let markT = 0, markY = 0;
+            if (prof) {
+                markT = now();
+                markY = clock ? clock.yielded : 0;
+                prof.sequences++;
+                prof.positions += T;
+                prof.targets += targetCount;
+            }
+            const lap = key => {
+                if (!prof) return;
+                const t = now(), y = clock ? clock.yielded : 0;
+                prof[key] += (t - markT) - (y - markY);
+                markT = t;
+                markY = y;
+            };
 
             // Forward pass: cache the gates required by the GRU derivatives.
             for (let t = 0; t < T; t++) {
@@ -2678,8 +3035,47 @@
                     ws, t
                 );
             }
+            lap("forward");
 
+            // Output layer for every assistant target, 4 positions at a time.
+            // It only needs the stored hidden states, so it runs here, before
+            // the GRU backward pass, which then just reads dhOut. Prompt
+            // positions get no output-layer loss/gradient (dhOut stays 0).
             let totalLoss = 0;
+            dhOut.fill(0, 0, T * H);
+
+            const outPos = s.outPos;
+            let M = 0;
+            for (let t = 0; t < T; t++) {
+                if (!mask || mask[t] === 1) outPos[M++] = t;
+            }
+
+            const buf = this.blockBufferFor(logits, V);
+            let g = 0;
+
+            for (; g + 4 <= M; g += 4) {
+                if (clock && now() - clock.last >= 20) yield;
+                const t0 = outPos[g], t1 = outPos[g + 1], t2 = outPos[g + 2], t3 = outPos[g + 3];
+                const b0 = t0 * H, b1 = t1 * H, b2 = t2 * H, b3 = t3 * H;
+
+                this.scoresBlock4(f, Hs, b0, b1, b2, b3, buf);
+                totalLoss += this.softmaxDeltaInPlace(buf, 0, V, tokenIDs[t0 + 1]);
+                totalLoss += this.softmaxDeltaInPlace(buf, V, V, tokenIDs[t1 + 1]);
+                totalLoss += this.softmaxDeltaInPlace(buf, 2 * V, V, tokenIDs[t2 + 1]);
+                totalLoss += this.softmaxDeltaInPlace(buf, 3 * V, V, tokenIDs[t3 + 1]);
+                this.outputGradBlock4(f, s, Hs, b0, b1, b2, b3, buf);
+            }
+
+            for (; g < M; g++) {
+                if (clock && now() - clock.last >= 20) yield;
+                const t = outPos[g];
+                const b = t * H;
+
+                this.logitsFlat(f, Hs, b, buf);
+                totalLoss += this.softmaxDeltaInPlace(buf, 0, V, tokenIDs[t + 1]);
+                this.outputGradBlock1(f, s, Hs, b, buf);
+            }
+            lap("output");
 
             // Each BPTT window is differentiated independently. The hidden state
             // itself is passed forward, but gradients stop at each window boundary.
@@ -2693,34 +3089,10 @@
                     const hPrev = t === 0 ? zero : Hs;
                     const pOff = t === 0 ? 0 : (t - 1) * H;
                     const tok = tokenIDs[t];
-                    const targetID = tokenIDs[t + 1];
                     const eo = tok * E;
 
-                    for (let h = 0; h < H; h++) hg[h] = fut[h];
-
-                    // Output layer: only for assistant targets. Prompt positions
-                    // skip this block but keep backpropagating through the GRU.
-                    const trainsHere = !mask || mask[t] === 1;
-                    if (trainsHere) {
-                        this.logitsFlat(f, Hs, base, logits);
-                        this.softmaxFlat(logits, probs, V);
-                        totalLoss -= Math.log(Math.max(probs[targetID], 1e-12));
-                    }
-
-                    for (let token = 0; trainsHere && token < V; token++) {
-                        if (token === 0 || token === 2) continue;
-
-                        const delta = probs[token] - (token === targetID ? 1 : 0);
-                        if (delta === 0) continue;
-
-                        gOB[token] += delta;
-                        const o = token * H;
-
-                        for (let h = 0; h < H; h++) {
-                            gO[o + h] += delta * Hs[base + h];
-                            hg[h] += oW[o + h] * delta;
-                        }
-                    }
+                    // Gradient on h_t: from the future plus the output layer.
+                    for (let h = 0; h < H; h++) hg[h] = fut[h] + dhOut[base + h];
 
                     // h = z * h_previous + (1-z) * candidate
                     for (let h = 0; h < H; h++) {
@@ -2735,7 +3107,16 @@
 
                     // Backpropagate through the candidate's recurrent matrix:
                     // candidate uses reset_gate * previous_hidden.
-                    for (let h = 0; h < H; h++) {
+                    // (Four matrix rows per pass: crg is read/written 4x less.)
+                    let h = 0;
+                    for (; h + 4 <= H; h += 4) {
+                        const c0 = cpre[h], c1 = cpre[h + 1], c2 = cpre[h + 2], c3 = cpre[h + 3];
+                        const w0 = h * H, w1 = w0 + H, w2 = w1 + H, w3 = w2 + H;
+                        for (let j = 0; j < H; j++) {
+                            crg[j] += cR[w0 + j] * c0 + cR[w1 + j] * c1 + cR[w2 + j] * c2 + cR[w3 + j] * c3;
+                        }
+                    }
+                    for (; h < H; h++) {
                         const cp = cpre[h];
                         const wh = h * H;
                         for (let j = 0; j < H; j++) crg[j] += cR[wh + j] * cp;
@@ -2748,44 +3129,33 @@
                         prevG[j] = hg[j] * Z[base + j];
                     }
 
-                    // Parameter gradients + recurrent contributions to h_previous.
-                    // Input-weight gradients and embedding gradient share one loop.
-                    const hasInput = tok !== 0;
-                    if (hasInput) eg.fill(0);
+                    // Bias gradients; keep the gate gradients of this step so
+                    // the weight gradients can be accumulated in blocks later.
+                    for (let k = 0; k < H; k++) {
+                        const up = upre[k], rp = rpre[k], cp = cpre[k];
+                        gUB[k] += up;
+                        gRB[k] += rp;
+                        gCB[k] += cp;
+                        GU[base + k] = up;
+                        GR[base + k] = rp;
+                        GC[base + k] = cp;
+                    }
 
-                    for (let h = 0; h < H; h++) {
-                        const up = upre[h], rp = rpre[h], cp = cpre[h];
-                        const we = h * E;
-                        const wh = h * H;
-
-                        gUB[h] += up;
-                        gRB[h] += rp;
-                        gCB[h] += cp;
-
-                        if (hasInput) {
-                            for (let e = 0; e < E; e++) {
-                                const x = emb[eo + e];
-                                gUW[we + e] += up * x;
-                                gRW[we + e] += rp * x;
-                                gCW[we + e] += cp * x;
-
-                                let g = eg[e];
-                                g += uW[we + e] * up;
-                                g += rW[we + e] * rp;
-                                g += cW[we + e] * cp;
-                                eg[e] = g;
-                            }
-                        }
-
+                    // Recurrent contribution to the previous hidden state.
+                    h = 0;
+                    for (; h + 4 <= H; h += 4) {
+                        const u0 = upre[h], u1 = upre[h + 1], u2 = upre[h + 2], u3 = upre[h + 3];
+                        const r0 = rpre[h], r1 = rpre[h + 1], r2 = rpre[h + 2], r3 = rpre[h + 3];
+                        const w0 = h * H, w1 = w0 + H, w2 = w1 + H, w3 = w2 + H;
                         for (let j = 0; j < H; j++) {
-                            const p = hPrev[pOff + j];
-                            gUR[wh + j] += up * p;
-                            gRR[wh + j] += rp * p;
-                            gCR[wh + j] += cp * RH[base + j];
-
-                            prevG[j] += uR[wh + j] * up;
-                            prevG[j] += rR[wh + j] * rp;
+                            prevG[j] += uR[w0 + j] * u0 + uR[w1 + j] * u1 + uR[w2 + j] * u2 + uR[w3 + j] * u3 +
+                                rR[w0 + j] * r0 + rR[w1 + j] * r1 + rR[w2 + j] * r2 + rR[w3 + j] * r3;
                         }
+                    }
+                    for (; h < H; h++) {
+                        const up = upre[h], rp = rpre[h];
+                        const wh = h * H;
+                        for (let j = 0; j < H; j++) prevG[j] += uR[wh + j] * up + rR[wh + j] * rp;
                     }
 
                     for (let j = 0; j < H; j++) {
@@ -2793,7 +3163,28 @@
                     }
 
                     // The embedding receives gradients from update, reset, and candidate gates.
-                    if (hasInput) {
+                    if (tok !== 0) {
+                        eg.fill(0);
+
+                        h = 0;
+                        for (; h + 2 <= H; h += 2) {
+                            const u0 = upre[h], u1 = upre[h + 1];
+                            const r0 = rpre[h], r1 = rpre[h + 1];
+                            const c0 = cpre[h], c1 = cpre[h + 1];
+                            const a = h * E, b = a + E;
+                            for (let e = 0; e < E; e++) {
+                                eg[e] += uW[a + e] * u0 + rW[a + e] * r0 + cW[a + e] * c0 +
+                                    uW[b + e] * u1 + rW[b + e] * r1 + cW[b + e] * c1;
+                            }
+                        }
+                        for (; h < H; h++) {
+                            const up = upre[h], rp = rpre[h], cp = cpre[h];
+                            const a = h * E;
+                            for (let e = 0; e < E; e++) {
+                                eg[e] += uW[a + e] * up + rW[a + e] * rp + cW[a + e] * cp;
+                            }
+                        }
+
                         if (!s.touched[tok]) {
                             s.touched[tok] = 1;
                             s.touchedList.push(tok);
@@ -2809,6 +3200,28 @@
 
                 windowEnd = windowStart;
             }
+            lap("backward");
+
+            // Weight gradients, accumulated over all steps in blocks of 4:
+            //   recurrent matrices:  gate gradient x previous hidden state
+            //   input matrices:      gate gradient x input embedding
+            // Step 0 has a zero previous state, and PAD inputs are skipped
+            // (they carry no input gradient), exactly as before.
+            for (let t = 1; t < T; t += 4) {
+                if (clock && now() - clock.last >= 20) yield;
+                this.recurrentGradBlock(s, Hs, RH, H, t, Math.min(4, T - t));
+            }
+
+            const inputSteps = s.inputSteps;
+            let inputCount = 0;
+            for (let t = 0; t < T; t++) {
+                if (tokenIDs[t] !== 0) inputSteps[inputCount++] = t;
+            }
+            for (let i = 0; i < inputCount; i += 4) {
+                if (clock && now() - clock.last >= 20) yield;
+                this.inputGradBlock(s, f, tokenIDs, inputSteps, i, Math.min(4, inputCount - i));
+            }
+            lap("weightGrad");
 
             // Average gradients over trained (assistant) tokens, then clip.
             const scale = 1 / targetCount;
@@ -2825,8 +3238,8 @@
                 this.applyClippedUpdate(f.cW, gCW, learningRate, scale);
                 this.applyClippedUpdate(f.cR, gCR, learningRate, scale);
                 this.applyClippedUpdate(f.cB, gCB, learningRate, scale);
-                this.applyClippedUpdate(f.oW, gO, learningRate, scale);
-                this.applyClippedUpdate(f.oB, gOB, learningRate, scale);
+                this.applyClippedUpdate(f.oW, s.gO, learningRate, scale);
+                this.applyClippedUpdate(f.oB, s.gOB, learningRate, scale);
 
                 for (let i = 0; i < s.touchedList.length; i++) {
                     const tokenID = s.touchedList[i];
@@ -2845,6 +3258,7 @@
             }
 
             for (let e = 0; e < E; e++) emb[e] = 0;
+            lap("optimizer");
 
             // Keep the (possibly swapped) scratch buffers owned by the state.
             s.fut = fut;
@@ -2926,7 +3340,8 @@
             const state = this.createTrainingState(flat, maxSteps, {
                 optimizer,
                 maxGradNorm: opts.maxGradNorm,
-                adamState: restored || undefined
+                adamState: restored || undefined,
+                profile: opts.profile !== undefined ? !!opts.profile : this.profileTraining
             });
             const resumedAdam = !!restored;
             const clock = {last: now(), yielded: 0};
@@ -2977,9 +3392,9 @@
             phaseEnd(timings.initialEvaluation, initialMark);
 
             // Full-dataset evaluation is expensive with a large vocabulary.
-            // Measure it every five epochs, plus the final epoch.
+            // Measure it every ten epochs, plus the final epoch.
             const evaluationInterval = (Number.isInteger(opts.evaluationInterval) && opts.evaluationInterval > 0)
-                ? opts.evaluationInterval : 5;
+                ? opts.evaluationInterval : 10;
             const metricsHistory = [];
             let bestValidationLoss = Infinity, bestValidationEpoch = null;
             const shuffleRandom = (Number.isFinite(opts.seed) && opts.seed > 0)
@@ -3117,6 +3532,35 @@
             console.log("Model build (unflatten + validate):", fmt(timings.modelBuild));
             console.log("Total inside trainLanguageModel:", timings.totalMs.toFixed(0) + " ms");
 
+            // Where the "Actual training" time went (only when profiling).
+            let profile = null;
+            if (state.prof) {
+                const p = state.prof;
+                const phases = ["forward", "output", "backward", "weightGrad", "optimizer"];
+                const names = {
+                    forward: "GRU forward", output: "Output layer (scores+softmax+grad)",
+                    backward: "GRU backward (recurrence)", weightGrad: "GRU weight gradients",
+                    optimizer: "Optimizer update (" + optimizer + ")"
+                };
+                let sum = 0;
+                for (const key of phases) sum += p[key];
+
+                profile = {
+                    sequences: p.sequences, positions: p.positions, targets: p.targets,
+                    measuredMs: sum, tokensPerSecond: sum > 0 ? p.targets / (sum / 1000) : 0,
+                    phases: {}
+                };
+
+                console.log("---------- GEF TRAINING PROFILE ----------");
+                for (const key of phases) {
+                    const share = sum > 0 ? 100 * p[key] / sum : 0;
+                    profile.phases[key] = {ms: p[key], percent: share};
+                    console.log(names[key] + ":", p[key].toFixed(0) + " ms (" + share.toFixed(1) + "%)");
+                }
+                console.log("Measured training compute:", sum.toFixed(0) + " ms |",
+                    profile.tokensPerSecond.toFixed(0), "training tokens/s");
+            }
+
             return {
                 trainedModel,
                 modelName: trainedModel.identity.name,
@@ -3139,7 +3583,8 @@
                 lossHistory,
                 lossEpochs,
                 updateLossHistory,
-                timings
+                timings,
+                ...(profile ? {profile} : {})
             };
         }
 
@@ -3206,37 +3651,61 @@
             const H = f.H, V = f.V;
             let tokens = 0, totalLoss = 0, top1 = 0, top5 = 0, unknownTargets = 0;
             let startHits = 0;
+            const buf = this.blockBufferFor(logits, V);
 
             for (let s = 0; s < sequences.length; s++) {
                 const sequence = sequences[s].tokens;
                 const mask = sequences[s].targetMask;
+                const responseStart = sequences[s].responseStart;
+                const T = sequence.length - 1;
 
-                for (let t = 0; t < sequence.length - 1; t++) {
+                for (let t = 0; t < T; t++) {
                     this.gruStepFlat(
                         f, sequence[t],
                         t === 0 ? ws.zero : ws.Hs,
                         t === 0 ? 0 : (t - 1) * H,
                         ws, t
                     );
-                    if (!mask[t]) continue;
-                    this.logitsFlat(f, ws.Hs, t * H, logits);
+                }
 
+                // Loss and rank of the true token for one scored position.
+                const tally = (off, t) => {
                     const target = sequence[t + 1];
-                    totalLoss += this.crossEntropyFromLogits(logits, V, target);
+                    totalLoss += this.crossEntropyAt(buf, off, V, target);
 
                     // Rank of the true token among all allowed tokens.
-                    const targetScore = logits[target];
+                    const targetScore = buf[off + target];
                     let rank = 0;
                     for (let token = 0; token < V; token++) {
                         if (token === 0 || token === 2) continue;
-                        if (logits[token] > targetScore) rank++;
+                        if (buf[off + token] > targetScore) rank++;
                     }
 
-                    if (t + 1 === sequences[s].responseStart && rank === 0) startHits++;
+                    if (t + 1 === responseStart && rank === 0) startHits++;
                     if (rank === 0) top1++;
                     if (rank < 5) top5++;
                     if (target === 1) unknownTargets++;
                     tokens++;
+                };
+
+                let count = 0;
+                for (let t = 0; t < T; t++) count += mask[t];
+                const targets = this.collectTargets(T, mask, count);
+                let g = 0;
+
+                for (; g + 4 <= count; g += 4) {
+                    const t0 = targets[g], t1 = targets[g + 1], t2 = targets[g + 2], t3 = targets[g + 3];
+                    this.scoresBlock4(f, ws.Hs, t0 * H, t1 * H, t2 * H, t3 * H, buf);
+                    tally(0, t0);
+                    tally(V, t1);
+                    tally(2 * V, t2);
+                    tally(3 * V, t3);
+                }
+
+                for (; g < count; g++) {
+                    const t = targets[g];
+                    this.logitsFlat(f, ws.Hs, t * H, buf);
+                    tally(0, t);
                 }
 
                 await this.maybeYield(clock);
