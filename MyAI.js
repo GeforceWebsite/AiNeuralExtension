@@ -2219,6 +2219,18 @@
                 // Convert adjusted scores into probabilities.
                 const probabilities = this.softmaxLanguage(logits);
 
+                // DEBUG: Display the five most likely tokens.
+                const rankedTokens = probabilities
+                    .map((probability, tokenID) => ({
+                        token: vocabulary.tokens[tokenID],
+                        tokenID,
+                        probability
+                    }))
+                .sort((a, b) => b.probability - a.probability)
+                .slice(0, 5);
+
+                console.log("GEF predictions:", rankedTokens);
+
                 let bestTokenID = -1;
                 let bestProbability = -1;
 
