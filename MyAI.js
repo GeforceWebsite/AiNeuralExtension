@@ -431,6 +431,22 @@
             }
         }
 
+        // Handles training functions that pause so the browser can keep responding.
+        async reportAsync(callback) {
+            try {
+                return JSON.stringify(await callback());
+            } catch (error) {
+                return JSON.stringify({
+                    error: error.message || "An unknown error occurred."
+                });
+            }
+        }
+
+        // Gives TurboWarp's browser thread a chance to process input and redraw.
+        yieldToBrowser() {
+            return new Promise(resolve => setTimeout(resolve, 0));
+        }
+
         // Repeatable random numbers make experiments reproducible.
         seededRandom(seed) {
             let state = Math.trunc(seed) >>> 0;
@@ -2054,11 +2070,11 @@
         }
 
         // Trains a complete dataset over multiple epochs.
-        trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength) {
+        async trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength) {
             this.validateSequenceModel(model);
 
-            if (!Number.isInteger(epochs) || epochs < 1 || epochs > 1000) {
-                throw new Error("Epochs must be a whole number from 1 to 1000.");
+            if (!Number.isInteger(epochs) || epochs < 1 || epochs > 10000) {
+                throw new Error("Epochs must be a whole number from 1 to 10000.");
             }
 
             if (typeof learningRate !== "number" ||
@@ -2078,9 +2094,7 @@
                 (model.vocabularySize * model.hiddenSize +
                     3 * model.hiddenSize * (model.embeddingDimensions + model.hiddenSize));
 
-            if (estimatedOperations > 500000000) {
-                throw new Error("This GRU training job is too large for one run. Use fewer epochs or examples, train in smaller batches, or lower the hidden size.");
-            }
+            console.log("Estimated training operations:", estimatedOperations);
 
             const trainedModel = JSON.parse(JSON.stringify(model));
             if (!trainedModel.identity || typeof trainedModel.identity !== "object") {
@@ -2089,10 +2103,12 @@
                 trainedModel.identity.name = "GEF";
             }
 
-            const initialLoss = sequences.reduce(
-                (sum, sequence) => sum + this.evaluateSequenceExample(sequence, trainedModel),
-                0
-            ) / sequences.length;
+            let initialLoss = 0;
+            for (const sequence of sequences) {
+                initialLoss += this.evaluateSequenceExample(sequence, trainedModel);
+                await this.yieldToBrowser();
+            }
+            initialLoss /= sequences.length;
 
             const lossHistory = [];
             const updateLossHistory = [];
@@ -2116,15 +2132,18 @@
                     );
                     updateLoss += result.loss;
                     tokensTrained += result.predictedTokens;
+                    await this.yieldToBrowser();
                 }
 
                 updateLoss /= sequences.length;
 
                 // Evaluate the updated model so initial/final loss are comparable.
-                const evaluatedLoss = sequences.reduce(
-                    (sum, sequence) => sum + this.evaluateSequenceExample(sequence, trainedModel),
-                    0
-                ) / sequences.length;
+                let evaluatedLoss = 0;
+                for (const sequence of sequences) {
+                    evaluatedLoss += this.evaluateSequenceExample(sequence, trainedModel);
+                    await this.yieldToBrowser();
+                }
+                evaluatedLoss /= sequences.length;
 
                 if (!Number.isFinite(evaluatedLoss) || !Number.isFinite(updateLoss)) {
                     throw new Error("Training produced an invalid loss.");
@@ -2692,7 +2711,7 @@
         }
 
         trainSequenceModel(args) {
-            return this.report(() => this.trainLanguageModel(
+            return this.reportAsync(() => this.trainLanguageModel(
                 this.parseJSON(args.MODEL, "Sequence model"),
                 this.parseJSON(args.VOCAB, "Vocabulary"),
                 this.parseJSON(args.DATASET, "Training dataset"),
