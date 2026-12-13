@@ -887,7 +887,7 @@
 
             // Set to true to print where training time goes (forward, output
             // layer, GRU backward, weight gradients, optimizer).
-            this.profileTraining = false;
+            this.profileTraining = true;
 
             // WebAssembly SIMD kernels for the output layer (auto-fallback).
             this.useWasm = true;
