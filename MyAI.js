@@ -431,18 +431,19 @@
             }
         }
 
-        // Handles training functions that pause so the browser can keep responding.
+        // Async version of report() for long jobs. It lets TurboWarp/the browser
+        // process clicks and redraws while training continues.
         async reportAsync(callback) {
             try {
                 return JSON.stringify(await callback());
             } catch (error) {
                 return JSON.stringify({
-                    error: error.message || "An unknown error occurred."
+                    error: error && error.message ? error.message : "An unknown error occurred."
                 });
             }
         }
 
-        // Gives TurboWarp's browser thread a chance to process input and redraw.
+        // Pause briefly so the browser can update the page between training steps.
         yieldToBrowser() {
             return new Promise(resolve => setTimeout(resolve, 0));
         }
@@ -2069,7 +2070,7 @@
             };
         }
 
-        // Trains a complete dataset over multiple epochs.
+        // Trains a complete dataset over multiple epochs without locking the UI.
         async trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength) {
             this.validateSequenceModel(model);
 
@@ -2094,6 +2095,9 @@
                 (model.vocabularySize * model.hiddenSize +
                     3 * model.hiddenSize * (model.embeddingDimensions + model.hiddenSize));
 
+            // This is an estimate for the console only, not a hard training cutoff.
+            // Training now yields between examples so large jobs do not monopolize
+            // the browser's main thread for the entire run.
             console.log("Estimated training operations:", estimatedOperations);
 
             const trainedModel = JSON.parse(JSON.stringify(model));
@@ -2103,14 +2107,19 @@
                 trainedModel.identity.name = "GEF";
             }
 
-            let initialLoss = 0;
+            let initialLossTotal = 0;
             for (const sequence of sequences) {
-                initialLoss += this.evaluateSequenceExample(sequence, trainedModel);
+                initialLossTotal += this.evaluateSequenceExample(sequence, trainedModel);
                 await this.yieldToBrowser();
             }
-            initialLoss /= sequences.length;
+            const initialLoss = initialLossTotal / sequences.length;
 
+            // Full-dataset evaluation is expensive with a large vocabulary.
+            // Measure it every five epochs, plus the final epoch, instead of
+            // repeating a complete evaluation after every training epoch.
+            const evaluationInterval = 5;
             const lossHistory = [];
+            const lossEpochs = [];
             const updateLossHistory = [];
             let tokensTrained = 0;
 
@@ -2136,26 +2145,39 @@
                 }
 
                 updateLoss /= sequences.length;
-
-                // Evaluate the updated model so initial/final loss are comparable.
-                let evaluatedLoss = 0;
-                for (const sequence of sequences) {
-                    evaluatedLoss += this.evaluateSequenceExample(sequence, trainedModel);
-                    await this.yieldToBrowser();
-                }
-                evaluatedLoss /= sequences.length;
-
-                if (!Number.isFinite(evaluatedLoss) || !Number.isFinite(updateLoss)) {
-                    throw new Error("Training produced an invalid loss.");
-                }
-
-                lossHistory.push(evaluatedLoss);
                 updateLossHistory.push(updateLoss);
+
+                if (!Number.isFinite(updateLoss)) {
+                    throw new Error("Training produced an invalid update loss.");
+                }
+
+                // Evaluate only at the configured interval. Always evaluate the
+                // final epoch too, so finalLoss reflects the finished model even
+                // when the requested epoch count is not a multiple of five.
+                const shouldEvaluate =
+                    (epoch + 1) % evaluationInterval === 0 || epoch === epochs - 1;
+                let evaluatedLoss = null;
+
+                if (shouldEvaluate) {
+                    let evaluatedLossTotal = 0;
+                    for (const sequence of sequences) {
+                        evaluatedLossTotal += this.evaluateSequenceExample(sequence, trainedModel);
+                        await this.yieldToBrowser();
+                    }
+                    evaluatedLoss = evaluatedLossTotal / sequences.length;
+
+                    if (!Number.isFinite(evaluatedLoss)) {
+                        throw new Error("Training produced an invalid evaluated loss.");
+                    }
+
+                    lossHistory.push(evaluatedLoss);
+                    lossEpochs.push(epoch + 1);
+                }
 
                 if ((epoch + 1) % logInterval === 0 || epoch === 0 || epoch === epochs - 1) {
                     console.log(
                         "GEF GRU epoch " + (epoch + 1) + "/" + epochs,
-                        "| evaluated loss:", evaluatedLoss,
+                        "| evaluated loss:", shouldEvaluate ? evaluatedLoss : "skipped (evaluated every " + evaluationInterval + " epochs)",
                         "| update loss:", updateLoss
                     );
                 }
@@ -2179,7 +2201,9 @@
                 tokensTrained,
                 initialLoss,
                 finalLoss,
+                evaluationInterval,
                 lossHistory,
+                lossEpochs,
                 updateLossHistory
             };
         }
