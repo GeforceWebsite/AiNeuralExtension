@@ -450,6 +450,15 @@
                         }
                     },
                     {
+                        opcode: "gradientCheck",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "gradient check seed [SEED] samples per parameter group [SAMPLES]",
+                        arguments: {
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            SAMPLES: {type: Scratch.ArgumentType.NUMBER, defaultValue: 5}
+                        }
+                    },
+                    {
                         opcode: "generalizationReport",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "generalization report model [MODEL] vocabulary [VOCAB] training set [TRAIN] validation set [VALIDATION]",
@@ -3053,6 +3062,120 @@
             };
         }
 
+        // --------------------------------------------------
+        // Gradient verification
+        // --------------------------------------------------
+
+        // Compares the hand-written BPTT gradients with central finite
+        // differences, g ~ (L(p + eps) - L(p - eps)) / (2 eps), on a tiny
+        // throw-away model and a short masked sequence. GEF's real model is
+        // never touched: everything runs on private copies.
+        //
+        // The analytic gradient is recovered from one training step with a
+        // very small learning rate: (before - after) / lr equals
+        // the gradient as long as clipping (+/-5) did not engage, which is
+        // checked and reported. BPTT is made exact (window >= sequence length).
+        runGradientCheck(seed, samplesPerGroup, epsilon) {
+            const eps = (typeof epsilon === "number" && epsilon > 0) ? epsilon : 1e-5;
+            const perGroup = Number.isInteger(samplesPerGroup) && samplesPerGroup > 0
+                ? Math.min(samplesPerGroup, 50) : 5;
+            const random = this.seededRandom(Number.isFinite(seed) ? seed : 1);
+
+            const text = "user: hi there. gef: hello there! user: how are you. gef: i am fine.";
+            const vocabulary = this.createVocabularyFromText(text);
+            const embeddings = this.createEmbeddingTable(vocabulary, 5, 7);
+            const model = this.initializeSequenceModel(vocabulary, embeddings, 6, 11);
+
+            const prepared = this.prepareSequenceDataset([{text}], vocabulary, model)[0];
+            const tokens = prepared.tokens;
+            const mask = prepared.targetMask;
+            const T = tokens.length - 1;
+            const lr = 1e-6;
+            const base = this.cloneFlat(this.getFlat(model));
+            const groups = ["uW", "uR", "uB", "rW", "rR", "rB", "cW", "cR", "cB", "oW", "oB", "emb"];
+
+            // Only indices that can matter: embedding rows of tokens that occur
+            // as inputs; output rows other than PAD/BOS.
+            const inputTokens = Array.from(new Set(tokens.slice(0, T)));
+            const pickIndex = (name, size) => {
+                if (name === "emb") {
+                    const tok = inputTokens[Math.floor(random() * inputTokens.length)];
+                    return tok * base.E + Math.floor(random() * base.E);
+                }
+                if (name === "oW" || name === "oB") {
+                    for (;;) {
+                        const tok = Math.floor(random() * base.V);
+                        if (tok === 0 || tok === 2) continue;
+                        return name === "oB" ? tok : tok * base.H + Math.floor(random() * base.H);
+                    }
+                }
+                return Math.floor(random() * size);
+            };
+
+            const lossAt = f => {
+                const ws = this.createStepBuffers(f.H, T);
+                return this.evaluateSequenceFlat(f, tokens, ws, new Float64Array(f.V), mask);
+            };
+
+            // Analytic gradients from one tiny training step.
+            const stepped = this.cloneFlat(base);
+            const state = this.createTrainingState(stepped, T);
+            this.trainSequenceFlat(stepped, tokens, lr, T, state, mask);
+
+            const results = [];
+            let worst = 0, clippedCount = 0;
+
+            for (const name of groups) {
+                for (let k = 0; k < perGroup; k++) {
+                    const i = pickIndex(name, base[name].length);
+
+                    // The step is lr * clip(sum_gradient * scale), so this is the
+                    // gradient of the MEAN assistant loss, like the numeric one.
+                    const analytic = (base[name][i] - stepped[name][i]) / lr;
+                    const clipped = Math.abs(analytic) >= 4.999;
+                    if (clipped) clippedCount++;
+
+                    const plus = this.cloneFlat(base);
+                    plus[name][i] += eps;
+                    const minus = this.cloneFlat(base);
+                    minus[name][i] -= eps;
+                    const numeric = (lossAt(plus) - lossAt(minus)) / (2 * eps);
+
+                    // Relative error, with a floor so ~0 gradients don't blow up.
+                    const denom = Math.max(Math.abs(analytic) + Math.abs(numeric), 1e-8);
+                    const relError = Math.abs(analytic - numeric) / denom;
+                    if (!clipped && relError > worst) worst = relError;
+
+                    results.push({
+                        parameter: name, index: i, analytic, numeric,
+                        relativeError: relError, clipped,
+                        status: clipped ? "skipped (clipped)"
+                            : relError < 1e-5 ? "ok"
+                            : relError < 1e-3 ? "warning" : "FAIL"
+                    });
+                }
+            }
+
+            const failures = results.filter(r => r.status === "FAIL");
+            const warnings = results.filter(r => r.status === "warning");
+
+            return {
+                passed: failures.length === 0,
+                epsilon: eps,
+                sequenceTokens: tokens.length,
+                assistantTargets: prepared.targetCount,
+                checked: results.length,
+                worstRelativeError: worst,
+                warnings: warnings.length,
+                failures: failures.length,
+                skippedClipped: clippedCount,
+                summary: failures.length === 0
+                    ? "Gradients agree with finite differences (worst relative error " + worst.toExponential(2) + ")."
+                    : "Mismatch in: " + Array.from(new Set(failures.map(r => r.parameter))).join(", ") + ".",
+                results
+            };
+        }
+
         // Sets or changes the model's stored identity without changing its weights.
         setLanguageModelName(model, name) {
             this.validateSequenceModel(model);
@@ -3750,6 +3873,10 @@
                 this.parseJSON(args.VOCAB, "Vocabulary"),
                 this.parseJSON(args.DATASET, "Evaluation dataset")
             ));
+        }
+
+        gradientCheck(args) {
+            return this.report(() => this.runGradientCheck(Number(args.SEED), Number(args.SAMPLES)));
         }
 
         generalizationReport(args) {
