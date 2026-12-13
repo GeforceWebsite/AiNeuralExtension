@@ -1668,6 +1668,12 @@
 
                 hidden = nextHidden;
 
+                console.log(
+                    "After processing token:",
+                    vocabulary.tokens[tokenID],
+                    hidden.map(value => Number(value.toFixed(4)))
+                );
+
                 const logits = new Array(model.vocabularySize);
 
                 for (let token = 0; token < model.vocabularySize; token++) {
