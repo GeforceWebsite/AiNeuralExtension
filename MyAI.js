@@ -1703,6 +1703,18 @@
             return flat;
         }
 
+        // Must be called after ANY in-place change to a model object: drops its
+        // validation flag, its flattened copy, and any parsed-JSON cache entry
+        // that still points at it.
+        invalidateModelCaches(model) {
+            this._validModels.delete(model);
+            this._flatCache.delete(model);
+
+            for (const [name, entry] of this._parseCache.entries()) {
+                if (entry.value === model) this._parseCache.delete(name);
+            }
+        }
+
         // Writes flat parameters back into nested arrays on `target`.
         writeFlatToModel(flat, target) {
             const unpack = (array, rows, columns) => {
@@ -2195,10 +2207,35 @@
 
         // Cross-entropy for one sequence using flat parameters (no changes made).
         evaluateSequenceFlat(f, tokenIDs, ws, logits) {
+            return this.runGeneratorSync(this.evaluateSequenceGen(f, tokenIDs, ws, logits, null));
+        }
+
+        // Runs a resumable job to completion without yielding.
+        runGeneratorSync(generator) {
+            let step = generator.next();
+            while (!step.done) step = generator.next();
+            return step.value;
+        }
+
+        // Runs a resumable job, giving the browser a turn whenever it asks.
+        async runGenerator(generator, clock) {
+            let step = generator.next();
+            while (!step.done) {
+                await this.yieldToBrowser();
+                clock.last = now();
+                step = generator.next();
+            }
+            return step.value;
+        }
+
+        // Resumable evaluation: yields (a signal, not a value) once ~20 ms of
+        // work has built up, so even a 512-token sequence cannot block the page.
+        *evaluateSequenceGen(f, tokenIDs, ws, logits, clock) {
             const count = tokenIDs.length - 1;
             let totalLoss = 0;
 
             for (let t = 0; t < count; t++) {
+                if (clock && now() - clock.last >= 20) yield;
                 this.gruStepFlat(
                     f, tokenIDs[t],
                     t === 0 ? ws.zero : ws.Hs,
@@ -2259,6 +2296,15 @@
 
         // One sequence of truncated BPTT on flat parameters. Returns mean loss.
         trainSequenceFlat(f, tokenIDs, learningRate, bpttLength, s) {
+            return this.runGeneratorSync(
+                this.trainSequenceGen(f, tokenIDs, learningRate, bpttLength, s, null)
+            );
+        }
+
+        // Resumable version: yields a signal every ~20 ms of work (checked once
+        // per time step in both the forward and backward passes). The final
+        // parameter update is O(parameters) and runs without a break.
+        *trainSequenceGen(f, tokenIDs, learningRate, bpttLength, s, clock) {
             const V = f.V, E = f.E, H = f.H;
             const T = tokenIDs.length - 1;
             const ws = s.ws;
@@ -2276,6 +2322,7 @@
 
             // Forward pass: cache the gates required by the GRU derivatives.
             for (let t = 0; t < T; t++) {
+                if (clock && now() - clock.last >= 20) yield;
                 this.gruStepFlat(
                     f, tokenIDs[t],
                     t === 0 ? zero : Hs,
@@ -2293,6 +2340,7 @@
                 fut.fill(0);
 
                 for (let t = windowEnd - 1; t >= windowStart; t--) {
+                    if (clock && now() - clock.last >= 20) yield;
                     const base = t * H;
                     const hPrev = t === 0 ? zero : Hs;
                     const pOff = t === 0 ? 0 : (t - 1) * H;
@@ -2459,8 +2507,7 @@
             const loss = this.trainSequenceFlat(f, tokenIDs, learningRate, bpttLength, state);
 
             this.writeFlatToModel(f, model);
-            this._validModels.delete(model);
-            this._flatCache.delete(model);
+            this.invalidateModelCaches(model);
 
             return {
                 loss,
@@ -2514,7 +2561,10 @@
             const evaluateAll = async () => {
                 let total = 0;
                 for (let i = 0; i < sequences.length; i++) {
-                    total += this.evaluateSequenceFlat(flat, sequences[i], state.ws, state.logits);
+                    total += await this.runGenerator(
+                        this.evaluateSequenceGen(flat, sequences[i], state.ws, state.logits, clock),
+                        clock
+                    );
                     await this.maybeYield(clock);
                 }
                 return total / sequences.length;
@@ -2535,6 +2585,7 @@
             console.log("GRU hidden size:", model.hiddenSize);
             console.log("Vocabulary size:", model.vocabularySize);
             console.log("Training examples:", sequences.length);
+            console.log("Tokens per epoch:", totalTrainingTokens, "| planned this session:", totalTrainingTokens * epochs);
             console.log("Initial evaluated loss:", initialLoss);
 
             const logInterval = Math.max(1, Math.floor(epochs / 20));
@@ -2544,8 +2595,9 @@
 
                 for (let sequenceIndex = 0; sequenceIndex < sequences.length; sequenceIndex++) {
                     const sequence = sequences[sequenceIndex];
-                    updateLoss += this.trainSequenceFlat(
-                        flat, sequence, learningRate, bpttLength, state
+                    updateLoss += await this.runGenerator(
+                        this.trainSequenceGen(flat, sequence, learningRate, bpttLength, state, clock),
+                        clock
                     );
                     tokensTrained += sequence.length - 1;
 
@@ -2578,7 +2630,8 @@
                     console.log(
                         "GEF GRU epoch " + (epoch + 1) + "/" + epochs,
                         "| evaluated loss:", shouldEvaluate ? evaluatedLoss : "skipped (evaluated every " + evaluationInterval + " epochs)",
-                        "| update loss:", updateLoss
+                        "| update loss:", updateLoss,
+                        "| tokens trained:", tokensTrained
                     );
                 }
             }
@@ -2594,6 +2647,7 @@
 
             console.log("========== GEF GRU TRAINING COMPLETE ==========");
             console.log("Initial evaluated loss:", initialLoss);
+            console.log("Tokens trained:", tokensTrained);
             console.log("Final evaluated loss:", finalLoss);
             console.log("Loss change:", finalLoss - initialLoss);
 
@@ -2851,23 +2905,19 @@
                 // trigram that has already appeared. Built from the generated
                 // text once, instead of testing every vocabulary token.
                 const generatedLength = generatedTokenIDs.length;
+                const banned = new Set();
 
                 if (generatedLength > 0) {
                     const previousToken = generatedTokenIDs[generatedLength - 1];
-                    logits[previousToken] -= 1000000;
+                    banned.add(previousToken);
 
                     if (generatedLength >= 2) {
                         const precedingToken = generatedTokenIDs[generatedLength - 2];
-                        const banned = new Set();
 
                         for (let i = 0; i <= generatedLength - 3; i++) {
                             if (generatedTokenIDs[i] === precedingToken &&
                                 generatedTokenIDs[i + 1] === previousToken) {
-                                const candidate = generatedTokenIDs[i + 2];
-                                if (candidate !== previousToken && !banned.has(candidate)) {
-                                    banned.add(candidate);
-                                    logits[candidate] -= 1000000;
-                                }
+                                banned.add(generatedTokenIDs[i + 2]);
                             }
                         }
                     }
@@ -2879,7 +2929,7 @@
                 let bestScore = -Infinity;
 
                 for (let tokenID = 0; tokenID < V; tokenID++) {
-                    if (tokenID === 0 || tokenID === 2) continue;
+                    if (tokenID === 0 || tokenID === 2 || banned.has(tokenID)) continue;
                     const score = logits[tokenID];
 
                     if (!Number.isFinite(score)) {
@@ -2897,6 +2947,7 @@
                 }
 
                 if (debug) {
+                    for (const id of banned) logits[id] = -Infinity;
                     const probabilities = this.softmaxLanguage(logits);
                     const rankedTokens = Array.from(probabilities, (probability, tokenID) => ({
                         token: vocabulary.tokens[tokenID],
