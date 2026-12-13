@@ -346,8 +346,23 @@
                             VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'},
                             DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"},{"text":"my name is gef"}]'},
                             EPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
-                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.01},
+                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.003},
                             WINDOW: {type: Scratch.ArgumentType.NUMBER, defaultValue: 32}
+                        }
+                    },
+                    {
+                        opcode: "trainSequenceModelValidated",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "train sequence model [MODEL] vocabulary [VOCAB] dataset [DATASET] validation set [VALIDATION] epochs [EPOCHS] learning rate [RATE] BPTT length [WINDOW] shuffle seed [SEED] (0 = random)",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'},
+                            DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"user: hello. gef: hello!"}]'},
+                            VALIDATION: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"user: hi. gef: hi!"}]'},
+                            EPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 10},
+                            RATE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.003},
+                            WINDOW: {type: Scratch.ArgumentType.NUMBER, defaultValue: 32},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
                         }
                     },
                     {
@@ -409,6 +424,24 @@
                                 defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
                             },
                             MAX: {type: Scratch.ArgumentType.NUMBER, defaultValue: 50}
+                        }
+                    },
+                    {
+                        opcode: "generateResponseSampled",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "generate response to [PROMPT] model [MODEL] vocabulary [VOCAB] max tokens [MAX] temperature [TEMPERATURE] top-k [TOPK] (0 = off) top-p [TOPP] (1 = off) seed [SEED] (0 = random)",
+                        arguments: {
+                            PROMPT: {type: Scratch.ArgumentType.STRING, defaultValue: "user: hello. gef:"},
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            },
+                            MAX: {type: Scratch.ArgumentType.NUMBER, defaultValue: 50},
+                            TEMPERATURE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.8},
+                            TOPK: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0},
+                            TOPP: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
                         }
                     },
                     {
@@ -2857,12 +2890,24 @@
             }
 
             const sessionStart = now();
+            const opts = options || {};
             const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
+
+            // Optional fixed validation set: never trained on, only measured.
+            const validationSequences = (Array.isArray(opts.validation) && opts.validation.length > 0)
+                ? this.prepareSequenceDataset(opts.validation, vocabulary, model)
+                : null;
+
             let totalTrainingTokens = 0;
             let maxSteps = 1;
             for (const sequence of sequences) {
                 totalTrainingTokens += sequence.targetCount;
                 if (sequence.tokens.length - 1 > maxSteps) maxSteps = sequence.tokens.length - 1;
+            }
+            if (validationSequences) {
+                for (const sequence of validationSequences) {
+                    if (sequence.tokens.length - 1 > maxSteps) maxSteps = sequence.tokens.length - 1;
+                }
             }
 
             const estimatedOperations = totalTrainingTokens * epochs *
@@ -2876,7 +2921,6 @@
             const flat = this.cloneFlat(this.getFlat(model));
             // Optimizer: Adam by default. Saved Adam state on the model
             // (model.optimizer) is reused so momentum carries across sessions.
-            const opts = options || {};
             const optimizer = opts.optimizer === "sgd" ? "sgd" : "adam";
             const restored = optimizer === "adam" ? this.restoreAdamState(model.optimizer, flat) : null;
             const state = this.createTrainingState(flat, maxSteps, {
@@ -2927,16 +2971,36 @@
             };
 
             const initialMark = phaseStart();
-            const initialLoss = await evaluateAll();
+            // With a validation set the per-token training loss from the metrics
+            // pass is used, which avoids a duplicate pass over the training data.
+            let initialLoss = validationSequences ? null : await evaluateAll();
             phaseEnd(timings.initialEvaluation, initialMark);
 
             // Full-dataset evaluation is expensive with a large vocabulary.
             // Measure it every five epochs, plus the final epoch.
-            const evaluationInterval = 5;
+            const evaluationInterval = (Number.isInteger(opts.evaluationInterval) && opts.evaluationInterval > 0)
+                ? opts.evaluationInterval : 5;
+            const metricsHistory = [];
+            let bestValidationLoss = Infinity, bestValidationEpoch = null;
+            const shuffleRandom = (Number.isFinite(opts.seed) && opts.seed > 0)
+                ? this.seededRandom(opts.seed) : undefined;
+            const measureAll = async () => ({
+                train: await this.computeSequenceMetrics(flat, sequences, state.ws, state.logits, clock),
+                validation: validationSequences
+                    ? await this.computeSequenceMetrics(flat, validationSequences, state.ws, state.logits, clock)
+                    : null
+            });
             const lossHistory = [];
             const lossEpochs = [];
             const updateLossHistory = [];
             let tokensTrained = 0;
+            if (validationSequences) {
+                const initialMeasure = phaseStart();
+                const first = await measureAll();
+                metricsHistory.push({epoch: 0, updateLoss: null, ...first});
+                initialLoss = first.train.loss;
+                phaseEnd(timings.initialEvaluation, initialMeasure);
+            }
 
             console.log("========== GEF GRU TRAINING START ==========");
             console.log("Model:", identity.name);
@@ -2954,7 +3018,7 @@
 
                 // Fresh random order every epoch (Fisher-Yates).
                 // For reproducible benchmarks pass this.seededRandom(seed) here.
-                const order = this.shuffleArray(sequences.map((_, index) => index));
+                const order = this.shuffleArray(sequences.map((_, index) => index), shuffleRandom);
 
                 for (const sequenceIndex of order) {
                     const sequence = sequences[sequenceIndex];
@@ -2982,7 +3046,18 @@
 
                 if (shouldEvaluate) {
                     const evalMark = phaseStart();
-                    evaluatedLoss = await evaluateAll();
+                    evaluatedLoss = validationSequences ? null : await evaluateAll();
+
+                    if (validationSequences) {
+                        const metrics = await measureAll();
+                        evaluatedLoss = metrics.train.loss;
+                        metricsHistory.push({epoch: epoch + 1, updateLoss, ...metrics});
+                        if (metrics.validation.loss < bestValidationLoss) {
+                            bestValidationLoss = metrics.validation.loss;
+                            bestValidationEpoch = epoch + 1;
+                        }
+                    }
+
                     const evalTime = phaseEnd(timings.periodicEvaluations, evalMark);
 
                     // The last evaluation is the "final evaluation".
@@ -3052,6 +3127,11 @@
                 tokensTrained,
                 optimizer,
                 resumedAdam,
+                shuffleSeed: shuffleRandom ? opts.seed : null,
+                validationExamples: validationSequences ? validationSequences.length : 0,
+                metricsHistory,
+                bestValidationLoss: validationSequences ? bestValidationLoss : null,
+                bestValidationEpoch,
                 adamStep: state.adam ? state.adam.step : 0,
                 initialLoss,
                 finalLoss,
@@ -3115,24 +3195,15 @@
             };
         }
 
-        // Next-token metrics for any dataset; the model is never changed.
-        // Loss is averaged per token (not per sequence), so compare the training
-        // and validation numbers from THIS function with each other.
-        async evaluateLanguageModel(model, vocabulary, dataset) {
-            this.validateSequenceModel(model);
-
-            const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
-            const f = this.getFlat(model);
+        // Assistant-only next-token metrics over prepared sequences. The GRU
+        // runs over every token, but only assistant targets (and EOS) are
+        // scored. The model is never changed.
+        //   loss          mean cross-entropy per assistant token
+        //   perplexity    exp(loss)
+        //   top1/top5     is the true token the best / one of the 5 best guesses
+        //   responseStartAccuracy  is the FIRST assistant token the top guess
+        async computeSequenceMetrics(f, sequences, ws, logits, clock) {
             const H = f.H, V = f.V;
-
-            let maxSteps = 1;
-            for (const sequence of sequences) {
-                if (sequence.tokens.length - 1 > maxSteps) maxSteps = sequence.tokens.length - 1;
-            }
-
-            const ws = this.createStepBuffers(H, maxSteps);
-            const logits = new Float64Array(V);
-            const clock = {last: now(), yielded: 0};
             let tokens = 0, totalLoss = 0, top1 = 0, top5 = 0, unknownTargets = 0;
             let startHits = 0;
 
@@ -3140,8 +3211,6 @@
                 const sequence = sequences[s].tokens;
                 const mask = sequences[s].targetMask;
 
-                // Assistant-only metrics: the GRU runs over every token, but
-                // only assistant targets (and EOS) are scored.
                 for (let t = 0; t < sequence.length - 1; t++) {
                     this.gruStepFlat(
                         f, sequence[t],
@@ -3188,6 +3257,27 @@
                 chanceLoss: Math.log(choices),
                 chanceTop1Accuracy: 1 / choices
             };
+        }
+
+        // Next-token metrics for any dataset; the model is never changed.
+        // Loss is averaged per assistant token (not per sequence), so compare
+        // the training and validation numbers from THIS function with each other.
+        async evaluateLanguageModel(model, vocabulary, dataset) {
+            this.validateSequenceModel(model);
+
+            const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
+            const f = this.getFlat(model);
+
+            let maxSteps = 1;
+            for (const sequence of sequences) {
+                if (sequence.tokens.length - 1 > maxSteps) maxSteps = sequence.tokens.length - 1;
+            }
+
+            const ws = this.createStepBuffers(f.H, maxSteps);
+            const logits = new Float64Array(f.V);
+            const clock = {last: now(), yielded: 0};
+
+            return this.computeSequenceMetrics(f, sequences, ws, logits, clock);
         }
 
         // Compares performance on training text vs unseen text.
@@ -3480,7 +3570,81 @@
         }
 
         // Generates a reply one token at a time using the GRU recurrence.
-        generateLanguageResponse(prompt, model, vocabulary, maxTokens) {
+        // Validates temperature / top-k / top-p. A setting at its "off" value
+        // (temperature 1, top-k 0, top-p 1) changes nothing, so each can be
+        // tested on its own.
+        normalizeSamplingOptions(options) {
+            const temperature = options.temperature === undefined ? 1 : Number(options.temperature);
+            const topK = options.topK === undefined ? 0 : Number(options.topK);
+            const topP = options.topP === undefined ? 1 : Number(options.topP);
+
+            if (!Number.isFinite(temperature) || temperature <= 0 || temperature > 5) {
+                throw new Error("Temperature must be greater than 0 and no more than 5.");
+            }
+            if (!Number.isInteger(topK) || topK < 0) {
+                throw new Error("Top-k must be a whole number, 0 or more (0 turns it off).");
+            }
+            if (!Number.isFinite(topP) || topP <= 0 || topP > 1) {
+                throw new Error("Top-p must be greater than 0 and at most 1 (1 turns it off).");
+            }
+
+            return {temperature, topK, topP};
+        }
+
+        // Picks one token: temperature scaling, then top-k, then top-p
+        // (nucleus), then a weighted random draw. PAD and BOS never qualify.
+        sampleNextToken(logits, V, settings, random) {
+            const ids = [];
+            const scaled = [];
+            let maxScore = -Infinity;
+
+            for (let tokenID = 0; tokenID < V; tokenID++) {
+                if (tokenID === 0 || tokenID === 2) continue;
+                const score = logits[tokenID];
+                if (!Number.isFinite(score)) {
+                    throw new Error("Model generated an invalid output score.");
+                }
+                ids.push(tokenID);
+                scaled.push(score / settings.temperature);
+                if (scaled[scaled.length - 1] > maxScore) maxScore = scaled[scaled.length - 1];
+            }
+
+            let order = ids.map((_, i) => i).sort((a, b) => scaled[b] - scaled[a]);
+
+            if (settings.topK > 0 && settings.topK < order.length) {
+                order = order.slice(0, settings.topK);
+            }
+
+            // Softmax over the survivors, in sorted order.
+            let probs = order.map(i => Math.exp(scaled[i] - maxScore));
+            let total = probs.reduce((x, y) => x + y, 0);
+            probs = probs.map(x => x / total);
+
+            if (settings.topP < 1) {
+                let cumulative = 0, keep = 0;
+                for (; keep < probs.length; keep++) {
+                    cumulative += probs[keep];
+                    if (cumulative >= settings.topP) { keep++; break; }
+                }
+                order = order.slice(0, Math.max(1, keep));
+                probs = probs.slice(0, order.length);
+                total = probs.reduce((x, y) => x + y, 0);
+                probs = probs.map(x => x / total);
+            }
+
+            let draw = random();
+            for (let i = 0; i < order.length; i++) {
+                draw -= probs[i];
+                if (draw <= 0) return ids[order[i]];
+            }
+            return ids[order[order.length - 1]];
+        }
+
+        // `options` (optional): {sampling: true, temperature, topK, topP, seed}.
+        // Without it, generation stays greedy with the repetition penalty and
+        // trigram ban. With it, tokens are sampled and NO penalty or ban is
+        // applied. Neither mode bans the previous token any more.
+        generateLanguageResponse(prompt, model, vocabulary, maxTokens, options) {
             this.validateSequenceModel(model);
             this.validateVocabulary(vocabulary);
 
@@ -3499,6 +3663,11 @@
             const debug = this.debugLogs;
             const f = this.getFlat(model);
             const H = f.H, V = f.V;
+
+            const sampling = !!(options && options.sampling);
+            const samplingSettings = sampling ? this.normalizeSamplingOptions(options) : null;
+            const random = (sampling && Number.isFinite(options.seed) && options.seed > 0)
+                ? this.seededRandom(options.seed) : Math.random;
 
             console.log("========== GEF GRU GENERATION START ==========");
             console.log("GEF original prompt:", prompt);
@@ -3602,19 +3771,20 @@
                     rawTop5Logged = true;
                 }
 
-                for (const [tokenID, count] of repetitionCounts.entries()) {
-                    if (tokenID !== 3) logits[tokenID] -= 2.5 + (count - 1) * 1.5;
+                if (!sampling) {
+                    for (const [tokenID, count] of repetitionCounts.entries()) {
+                        if (tokenID !== 3) logits[tokenID] -= 2.5 + (count - 1) * 1.5;
+                    }
                 }
 
-                // Hard bans: never repeat the previous token or complete a
-                // trigram that has already appeared. Built from the generated
-                // text once, instead of testing every vocabulary token.
+                // Hard ban (greedy mode only): never complete a trigram that
+                // has already appeared. The old ban on the immediately
+                // previous token is gone, since natural language repeats words.
                 const generatedLength = generatedTokenIDs.length;
                 const banned = new Set();
 
-                if (generatedLength > 0) {
+                if (!sampling && generatedLength > 0) {
                     const previousToken = generatedTokenIDs[generatedLength - 1];
-                    banned.add(previousToken);
 
                     if (generatedLength >= 2) {
                         const precedingToken = generatedTokenIDs[generatedLength - 2];
@@ -3633,7 +3803,11 @@
                 let bestTokenID = -1;
                 let bestScore = -Infinity;
 
-                for (let tokenID = 0; tokenID < V; tokenID++) {
+                if (sampling) {
+                    bestTokenID = this.sampleNextToken(logits, V, samplingSettings, random);
+                }
+
+                for (let tokenID = 0; !sampling && tokenID < V; tokenID++) {
                     if (tokenID === 0 || tokenID === 2 || banned.has(tokenID)) continue;
                     const score = logits[tokenID];
 
@@ -3937,6 +4111,31 @@
             ));
         }
 
+        // Same as trainSequenceModel, plus a fixed validation set measured
+        // every epoch. The result's metricsHistory holds, per epoch, the
+        // assistant-only loss / perplexity / top-1 / top-5 / response-start
+        // accuracy for both training and validation data.
+        async trainSequenceModelValidated(args) {
+            try {
+                const model = this.parseJSON(args.MODEL, "Sequence model");
+                const vocabulary = this.parseJSON(args.VOCAB, "Vocabulary");
+                const dataset = this.parseJSON(args.DATASET, "Training dataset");
+                const validation = this.parseJSON(args.VALIDATION, "Validation dataset");
+
+                const result = await this.trainLanguageModel(
+                    model, vocabulary, dataset,
+                    Number(args.EPOCHS), Number(args.RATE), Number(args.WINDOW),
+                    {validation, evaluationInterval: 1, seed: Number(args.SEED)}
+                );
+
+                return JSON.stringify(result);
+            } catch (error) {
+                return JSON.stringify({
+                    error: error && error.message ? error.message : "An unknown error occurred."
+                });
+            }
+        }
+
         async trainSequenceModel(args) {
             try {
                 const parseStart = now();
@@ -3995,6 +4194,28 @@
         }
 
         // Returns plain text so TurboWarp can display it directly in a say block.
+        generateResponseSampled(args) {
+            try {
+                const result = this.generateLanguageResponse(
+                    args.PROMPT,
+                    this.parseJSON(args.MODEL, "Sequence model"),
+                    this.parseJSON(args.VOCAB, "Vocabulary"),
+                    Number(args.MAX),
+                    {
+                        sampling: true,
+                        temperature: Number(args.TEMPERATURE),
+                        topK: Number(args.TOPK),
+                        topP: Number(args.TOPP),
+                        seed: Number(args.SEED)
+                    }
+                );
+
+                return result.text;
+            } catch (error) {
+                return "[GEF error] " + (error.message || "An unknown error occurred.");
+            }
+        }
+
         generateResponse(args) {
             try {
                 const result = this.generateLanguageResponse(
