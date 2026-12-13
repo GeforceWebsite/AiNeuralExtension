@@ -2125,7 +2125,20 @@
             let hidden = new Array(H).fill(0);
 
             // Process the prompt through the recurrent network.
-            for (const tokenID of promptIDs) {
+            for (
+                let promptIndex = 0;
+                promptIndex < promptIDs.length;
+                promptIndex++
+            ) {
+                const tokenID = promptIDs[promptIndex];
+
+                // Inspect the hidden state before processing "gef:"
+                if (promptIndex === promptIDs.length - 2) {
+                console.log(
+                "GEF hidden state BEFORE assistant prefix:",
+                hidden.slice()
+            );
+        }
                 const embedding = model.embeddings[tokenID];
                 const nextHidden = new Array(H);
 
