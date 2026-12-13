@@ -2146,8 +2146,22 @@
                 hidden = nextHidden;
 
             }
-            console.log("GEF prompt IDs:", promptIDs);
+            console.log(
+                "GEF prompt tokens:",
+                promptIDs.map(tokenID => ({
+                    tokenID,
+                    token: vocabulary.tokens[tokenID]
+                }))
+            );
+
             console.log("GEF final prompt hidden state:", hidden);
+
+            console.log(
+                "Saturated neurons:",
+                hidden.filter(value => Math.abs(value) > 0.95).length,
+                "/",
+                hidden.length
+            );
 
             const generatedTokenIDs = [];
             const repetitionCounts = new Map();
