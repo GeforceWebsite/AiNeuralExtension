@@ -30,6 +30,15 @@
     //       blocked by 4 rows. Fewer reads/writes of the gradient matrices.
     //     * Adam update loop has no per-element function call.
     //     * Periodic evaluation / metrics use the same blocked output scores.
+    // - WebAssembly SIMD kernels (see WASM_KERNELS_BASE64 below) run the
+    //   output-layer scores and gradients two numbers at a time. They do the
+    //   same additions in the same order as the JavaScript kernels, so the
+    //   results are bit-identical. If WebAssembly/SIMD is unavailable the
+    //   JavaScript kernels are used automatically (set this.useWasm = false
+    //   to force that).
+    // - Training schedule: warmup + cosine learning-rate decay, and with a
+    //   validation set the weights from the best validation epoch are the
+    //   ones returned (see this.trainingDefaults).
     // - Set this.profileTraining = true (or pass {profile: true}) to print a
     //   per-phase timing table after training.
     // =====================================================================
@@ -37,6 +46,9 @@
     const now = (typeof performance !== "undefined" && performance.now)
         ? () => performance.now()
         : () => Date.now();
+
+    // SIMD output-layer kernels (scores4, grad4), compiled from WAT.
+    const WASM_KERNELS_BASE64 = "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";
 
     function sig(x) {
         if (x >= 0) return 1 / (1 + Math.exp(-x));
@@ -62,6 +74,25 @@
             // Set to true to print where training time goes (forward, output
             // layer, GRU backward, weight gradients, optimizer).
             this.profileTraining = false;
+
+            // WebAssembly SIMD kernels for the output layer (auto-fallback).
+            this.useWasm = true;
+            this._wasmModule = null;
+            this._wasmTried = false;
+
+            // Training schedule used when trainLanguageModel gets no override.
+            //   lrSchedule: "cosine" | "linear" | "constant"
+            //     (constant = the old behaviour: a fixed learning rate)
+            //   warmupFraction: share of the update steps spent ramping up
+            //   minLearningRateFraction: where the decay ends (x base rate)
+            //   keepBestCheckpoint: with a validation set, return the weights
+            //     from the best validation epoch instead of the last epoch
+            this.trainingDefaults = {
+                lrSchedule: "cosine",
+                warmupFraction: 0.05,
+                minLearningRateFraction: 0.1,
+                keepBestCheckpoint: true
+            };
         }
 
         getInfo() {
@@ -2001,6 +2032,128 @@
         // --------------------------------------------------
         // Blocked output-layer kernels
         // --------------------------------------------------
+
+        // --------------------------------------------------
+        // WebAssembly SIMD support (optional, automatic fallback)
+        // --------------------------------------------------
+        async getWasmModule() {
+            if (!this.useWasm) return null;
+            if (this._wasmTried) return this._wasmModule;
+            this._wasmTried = true;
+
+            try {
+                if (typeof WebAssembly === "undefined" || typeof atob !== "function") return null;
+                const text = atob(WASM_KERNELS_BASE64);
+                const bytes = new Uint8Array(text.length);
+                for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+                // validate() is false when this browser has no SIMD support.
+                if (!WebAssembly.validate(bytes)) return null;
+                this._wasmModule = await WebAssembly.compile(bytes);
+            } catch (error) {
+                this._wasmModule = null;
+            }
+
+            return this._wasmModule;
+        }
+
+        // Moves the output layer's big arrays into WebAssembly memory (same
+        // numbers, same typed-array API) and enables the SIMD kernels for
+        // this training session. Returns true when the SIMD path is active.
+        async attachWasm(flat, state) {
+            try {
+                const module = await this.getWasmModule();
+                if (!module) return false;
+
+                const V = flat.V, H = flat.H;
+                const steps = state.dhOut.length / H;
+                const counts = [V * H, V, V * H, V, steps * H, steps * H, 4 * V, 4 * H];
+                const doubles = counts.reduce((a, b) => a + b, 0);
+                const pages = Math.ceil((doubles * 8 + 4096) / 65536);
+                if (pages > 16000) return false;
+
+                const memory = new WebAssembly.Memory({initial: pages});
+                const instance = await WebAssembly.instantiate(module, {env: {memory}});
+                let pointer = 0;
+                const take = n => {
+                    const view = new Float64Array(memory.buffer, pointer, n);
+                    pointer += n * 8;
+                    return view;
+                };
+
+                const oW = take(V * H), oB = take(V), gO = take(V * H), gOB = take(V);
+                const Hs = take(steps * H), dhOut = take(steps * H), buf = take(4 * V), X = take(4 * H);
+
+                oW.set(flat.oW); flat.oW = oW;
+                oB.set(flat.oB); flat.oB = oB;
+                state.gO = gO;           // zero at the start of a session
+                state.gOB = gOB;
+                state.ws.Hs = Hs;
+                state.dhOut = dhOut;
+                this._blockBufs.set(state.logits, buf);
+
+                flat.wasm = {
+                    memory, X,
+                    scores4: instance.exports.scores4,
+                    grad4: instance.exports.grad4
+                };
+                return true;
+            } catch (error) {
+                return false;
+            }
+        }
+
+        // --------------------------------------------------
+        // Learning-rate schedule
+        // --------------------------------------------------
+        // Rate for update number `step` (0-based) out of `total`.
+        learningRateAt(step, total, base, schedule, warmupSteps, minFraction) {
+            if (schedule === "constant") return base;
+
+            if (warmupSteps > 0 && step < warmupSteps) {
+                return base * ((step + 1) / warmupSteps);
+            }
+
+            const span = Math.max(1, total - warmupSteps);
+            const progress = Math.min(1, Math.max(0, (step - warmupSteps) / span));
+            const factor = schedule === "linear"
+                ? 1 - (1 - minFraction) * progress
+                : minFraction + (1 - minFraction) * 0.5 * (1 + Math.cos(Math.PI * progress));
+
+            return base * factor;
+        }
+
+        // Copy of everything that defines "the weights right now".
+        snapshotTraining(flat, state) {
+            const names = this.adamParameterNames;
+            const copy = {params: {}, adam: null};
+
+            for (const name of names) copy.params[name] = flat[name].slice();
+
+            if (state.adam) {
+                copy.adam = {step: state.adam.step, m: {}, v: {}};
+                for (const name of names) {
+                    copy.adam.m[name] = state.adam.m[name].slice();
+                    copy.adam.v[name] = state.adam.v[name].slice();
+                }
+            }
+
+            return copy;
+        }
+
+        // Writes a snapshot back in place (keeps the WebAssembly views).
+        restoreTraining(copy, flat, state) {
+            for (const name of this.adamParameterNames) {
+                flat[name].set(copy.params[name]);
+
+                if (copy.adam && state.adam) {
+                    state.adam.m[name].set(copy.adam.m[name]);
+                    state.adam.v[name].set(copy.adam.v[name]);
+                }
+            }
+
+            if (copy.adam && state.adam) state.adam.step = copy.adam.step;
+        }
+
         // Scratch space for scoring 4 positions at once (4 * V numbers),
         // one per `logits` array so concurrent jobs never share it.
         blockBufferFor(logits, V) {
@@ -2033,6 +2186,20 @@
         scoresBlock4(f, Hs, b0, b1, b2, b3, buf) {
             const V = f.V, H = f.H, oW = f.oW, oB = f.oB;
             const V2 = 2 * V, V3 = 3 * V;
+
+            // SIMD path: interleave the 4 hidden states, then one call.
+            const w = f.wasm;
+            if (w && oW.buffer === w.memory.buffer && buf.buffer === w.memory.buffer) {
+                const X = w.X;
+                for (let h = 0; h < H; h++) {
+                    const i = 4 * h;
+                    X[i] = Hs[b0 + h]; X[i + 1] = Hs[b1 + h];
+                    X[i + 2] = Hs[b2 + h]; X[i + 3] = Hs[b3 + h];
+                }
+                w.scores4(oW.byteOffset, oB.byteOffset, X.byteOffset, buf.byteOffset, V, H);
+                return;
+            }
+
             let t = 0;
 
             for (; t + 1 < V; t += 2) {
@@ -2163,6 +2330,19 @@
             const V = f.V, H = f.H, oW = f.oW;
             const gO = s.gO, gOB = s.gOB, dh = s.dhOut;
             const V2 = 2 * V, V3 = 3 * V;
+
+            const w = f.wasm;
+            if (w && oW.buffer === w.memory.buffer && gO.buffer === w.memory.buffer &&
+                dh.buffer === w.memory.buffer && Hs.buffer === w.memory.buffer &&
+                buf.buffer === w.memory.buffer) {
+                const hp = Hs.byteOffset, dp = dh.byteOffset;
+                w.grad4(oW.byteOffset, gO.byteOffset, gOB.byteOffset,
+                    hp + b0 * 8, hp + b1 * 8, hp + b2 * 8, hp + b3 * 8,
+                    dp + b0 * 8, dp + b1 * 8, dp + b2 * 8, dp + b3 * 8,
+                    buf.byteOffset, V, H);
+                return;
+            }
+
             let t = 0;
 
             for (; t + 1 < V; t += 2) {
@@ -3344,7 +3524,23 @@
                 profile: opts.profile !== undefined ? !!opts.profile : this.profileTraining
             });
             const resumedAdam = !!restored;
+            const wasmActive = await this.attachWasm(flat, state);
             const clock = {last: now(), yielded: 0};
+
+            // Learning-rate schedule and best-checkpoint settings.
+            const defaults = this.trainingDefaults || {};
+            const pick = (name, fallback) => opts[name] !== undefined ? opts[name]
+                : (defaults[name] !== undefined ? defaults[name] : fallback);
+            const scheduleName = ["cosine", "linear", "constant"].includes(pick("lrSchedule", "constant"))
+                ? pick("lrSchedule", "constant") : "constant";
+            const warmupFraction = Math.min(0.5, Math.max(0, Number(pick("warmupFraction", 0)) || 0));
+            const minFraction = Math.min(1, Math.max(0, Number(pick("minLearningRateFraction", 0.1))));
+            const keepBestCheckpoint = !!pick("keepBestCheckpoint", false);
+            const totalUpdates = sequences.length * epochs;
+            const warmupSteps = Math.round(totalUpdates * warmupFraction);
+            let updateNumber = 0;
+            const learningRateHistory = [];
+            let bestSnapshot = null, bestTrainLoss = null;
 
             // Phase timers. wall = real elapsed time, yieldWait = time spent
             // handing the browser a turn, compute = wall - yieldWait.
@@ -3427,6 +3623,8 @@
 
             const logInterval = Math.max(1, Math.floor(epochs / 20));
 
+            let lastRate = learningRate;
+
             for (let epoch = 0; epoch < epochs; epoch++) {
                 let updateLoss = 0;
                 const trainMark = phaseStart();
@@ -3437,8 +3635,12 @@
 
                 for (const sequenceIndex of order) {
                     const sequence = sequences[sequenceIndex];
+                    const stepRate = this.learningRateAt(
+                        updateNumber++, totalUpdates, learningRate, scheduleName, warmupSteps, minFraction
+                    );
+                    lastRate = stepRate;
                     updateLoss += await this.runGenerator(
-                        this.trainSequenceGen(flat, sequence.tokens, learningRate, bpttLength, state, clock, sequence.targetMask),
+                        this.trainSequenceGen(flat, sequence.tokens, stepRate, bpttLength, state, clock, sequence.targetMask),
                         clock
                     );
                     tokensTrained += sequence.targetCount;
@@ -3447,6 +3649,7 @@
                 }
 
                 phaseEnd(timings.training, trainMark);
+                learningRateHistory.push(lastRate);
 
                 updateLoss /= sequences.length;
                 updateLossHistory.push(updateLoss);
@@ -3470,6 +3673,13 @@
                         if (metrics.validation.loss < bestValidationLoss) {
                             bestValidationLoss = metrics.validation.loss;
                             bestValidationEpoch = epoch + 1;
+
+                            // Remember these weights unless this is the last
+                            // epoch (then the current weights already are them).
+                            if (keepBestCheckpoint) {
+                                bestSnapshot = epoch === epochs - 1 ? null : this.snapshotTraining(flat, state);
+                                bestTrainLoss = metrics.train.loss;
+                            }
                         }
                     }
 
@@ -3496,6 +3706,13 @@
                 }
             }
 
+            // If an earlier epoch validated better than the last one, return
+            // those weights (and the matching Adam state) instead.
+            const lastEpochLoss = lossHistory[lossHistory.length - 1];
+            const restoredBest = !!bestSnapshot;
+            if (restoredBest) this.restoreTraining(bestSnapshot, flat, state);
+            bestSnapshot = null;
+
             // Build the result model: same fields as the input, new parameters.
             const buildMark = phaseStart();
             const trainedModel = {...model};
@@ -3512,9 +3729,16 @@
             phaseEnd(timings.modelBuild, buildMark);
             timings.totalMs = now() - sessionStart;
             timings.yieldWaitTotalMs = clock.yielded;
-            const finalLoss = lossHistory[lossHistory.length - 1];
+            const finalLoss = restoredBest ? bestTrainLoss : lastEpochLoss;
 
             console.log("========== GEF GRU TRAINING COMPLETE ==========");
+            console.log("Kernels:", wasmActive ? "WebAssembly SIMD" : "JavaScript");
+            console.log("Learning rate schedule:", scheduleName,
+                "| warmup steps:", warmupSteps, "| last rate:", lastRate);
+            if (restoredBest) {
+                console.log("Returned the best checkpoint from epoch", bestValidationEpoch,
+                    "(validation loss", bestValidationLoss + "), not the last epoch.");
+            }
             console.log("Initial evaluated loss:", initialLoss);
             console.log("Tokens trained:", tokensTrained);
             console.log("Final evaluated loss:", finalLoss);
@@ -3577,6 +3801,13 @@
                 bestValidationLoss: validationSequences ? bestValidationLoss : null,
                 bestValidationEpoch,
                 adamStep: state.adam ? state.adam.step : 0,
+                kernel: wasmActive ? "wasm-simd" : "javascript",
+                lrSchedule: scheduleName,
+                warmupSteps,
+                learningRateHistory,
+                restoredBestCheckpoint: restoredBest,
+                returnedEpoch: restoredBest ? bestValidationEpoch : epochs,
+                lastEpochLoss,
                 initialLoss,
                 finalLoss,
                 evaluationInterval,
