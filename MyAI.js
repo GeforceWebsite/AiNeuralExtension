@@ -2,6 +2,13 @@
     "use strict";
 
     // =====================================================================
+    // COMBINED BUILD: My AI (CPU engine, unchanged) + MyAIGPU (WebGPU output
+    // layer, stage 1) in ONE extension. The GPU part is only used by the three
+    // blocks under "GPU (experimental)"; training and generation still run on
+    // the CPU exactly as before.
+    // =====================================================================
+
+    // =====================================================================
     // SPEED NOTES
     // - GRU training / evaluation / generation run on flat Float64Arrays
     //   instead of nested JS arrays (same math, same results, far less
@@ -56,6 +63,811 @@
         if (x >= 0) return 1 / (1 + Math.exp(-x));
         const e = Math.exp(x);
         return e / (1 + e);
+    }
+
+    // =====================================================================
+    // GPU ENGINE (MyAIGPU, stage 1: output layer on WebGPU)
+    // Self-contained. The CPU engine below never calls it yet; the GPU blocks
+    // at the end of the block list (GPU status / details / self-test) use it.
+    // =====================================================================
+    const MyAIGPUKit = (function () {
+        "use strict";
+
+        const PAD = 0, BOS = 2;
+        const now = (typeof performance !== "undefined" && performance.now)
+            ? () => performance.now() : () => Date.now();
+
+    // ------------------------------------------------------------------
+    // WGSL kernels. One shader module per kernel, 16x16 shared-memory tiles.
+    // Every declared binding is used (required for layout:"auto").
+    // ------------------------------------------------------------------
+        const HDR = /* wgsl */`
+    struct Params { M: u32, V: u32, H: u32, pad: u32 };
+    @group(0) @binding(0) var<uniform> p: Params;
+    `;
+
+    // L[m,v] = B[v] + sum_h hid[m,h] * W[v,h]       (PAD/BOS -> 0)
+        const WGSL_LOGITS = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> hid: array<f32>;
+    @group(0) @binding(2) var<storage, read> W: array<f32>;
+    @group(0) @binding(3) var<storage, read> B: array<f32>;
+    @group(0) @binding(4) var<storage, read_write> L: array<f32>;
+
+    var<workgroup> tA: array<f32, 256>;
+    var<workgroup> tB: array<f32, 256>;
+
+    @compute @workgroup_size(16, 16)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let tx = li.x;
+        let ty = li.y;
+        let m = wg.y * 16u + ty;
+        let v = wg.x * 16u + tx;
+        var acc: f32 = 0.0;
+        let nt = (p.H + 15u) / 16u;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let k = t * 16u + tx;
+            var a: f32 = 0.0;
+            if (m < p.M && k < p.H) { a = hid[m * p.H + k]; }
+            tA[ty * 16u + tx] = a;
+            let vr = wg.x * 16u + ty;
+            var b: f32 = 0.0;
+            if (vr < p.V && k < p.H) { b = W[vr * p.H + k]; }
+            tB[ty * 16u + tx] = b;
+            workgroupBarrier();
+            for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                acc = acc + tA[ty * 16u + kk] * tB[tx * 16u + kk];
+            }
+            workgroupBarrier();
+        }
+        if (m < p.M && v < p.V) {
+            if (v == 0u || v == 2u) { L[m * p.V + v] = 0.0; }
+            else { L[m * p.V + v] = acc + B[v]; }
+        }
+    }
+    `;
+
+    // One workgroup per row: softmax over v != PAD,BOS ; L becomes delta.
+        const WGSL_SOFTMAX = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> tgt: array<u32>;
+    @group(0) @binding(2) var<storage, read_write> L: array<f32>;
+    @group(0) @binding(3) var<storage, read_write> loss: array<f32>;
+
+    var<workgroup> red: array<f32, 256>;
+
+    @compute @workgroup_size(256)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let m = wg.x;
+        let tid = li.x;
+        let base = m * p.V;
+
+        var mx: f32 = -3.0e38;
+        for (var v = tid; v < p.V; v = v + 256u) {
+            if (v != 0u && v != 2u) { mx = max(mx, L[base + v]); }
+        }
+        red[tid] = mx;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s = s >> 1u) {
+            if (tid < s) { red[tid] = max(red[tid], red[tid + s]); }
+            workgroupBarrier();
+        }
+        let maxv = red[0];
+        workgroupBarrier();
+
+        var sum: f32 = 0.0;
+        for (var v = tid; v < p.V; v = v + 256u) {
+            if (v == 0u || v == 2u) { L[base + v] = 0.0; }
+            else {
+                let e = exp(L[base + v] - maxv);
+                L[base + v] = e;
+                sum = sum + e;
+            }
+        }
+        red[tid] = sum;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s = s >> 1u) {
+            if (tid < s) { red[tid] = red[tid] + red[tid + s]; }
+            workgroupBarrier();
+        }
+        let total = red[0];
+        let inv = 1.0 / total;
+
+        for (var v = tid; v < p.V; v = v + 256u) {
+            L[base + v] = L[base + v] * inv;
+        }
+
+    // The thread that owns column t (t % 256 == tid) already wrote it, so
+    // no cross-thread storage synchronisation is needed here.
+        let t = tgt[m];
+        if (t < p.V && (t % 256u) == tid) {
+            let pt = L[base + t];
+            loss[m] = -log(max(pt, 1.0e-12));
+            if (t != 0u && t != 2u) { L[base + t] = pt - 1.0; }
+        }
+        if (t >= p.V && tid == 0u) { loss[m] = -log(1.0e-12); }
+    }
+    `;
+
+    // dH[m,h] = sum_v D[m,v] * W[v,h]
+        const WGSL_DH = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> D: array<f32>;
+    @group(0) @binding(2) var<storage, read> W: array<f32>;
+    @group(0) @binding(3) var<storage, read_write> dH: array<f32>;
+
+    var<workgroup> tA: array<f32, 256>;
+    var<workgroup> tB: array<f32, 256>;
+
+    @compute @workgroup_size(16, 16)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let tx = li.x;
+        let ty = li.y;
+        let m = wg.y * 16u + ty;
+        let h = wg.x * 16u + tx;
+        var acc: f32 = 0.0;
+        let nt = (p.V + 15u) / 16u;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let kx = t * 16u + tx;
+            var a: f32 = 0.0;
+            if (m < p.M && kx < p.V) { a = D[m * p.V + kx]; }
+            tA[ty * 16u + tx] = a;
+            let ky = t * 16u + ty;
+            var b: f32 = 0.0;
+            if (ky < p.V && h < p.H) { b = W[ky * p.H + h]; }
+            tB[ty * 16u + tx] = b;
+            workgroupBarrier();
+            for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                acc = acc + tA[ty * 16u + kk] * tB[kk * 16u + tx];
+            }
+            workgroupBarrier();
+        }
+        if (m < p.M && h < p.H) { dH[m * p.H + h] = acc; }
+    }
+    `;
+
+    // gO[v,h] += sum_m D[m,v] * hid[m,h]
+        const WGSL_GO = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> D: array<f32>;
+    @group(0) @binding(2) var<storage, read> hid: array<f32>;
+    @group(0) @binding(3) var<storage, read_write> gO: array<f32>;
+
+    var<workgroup> tA: array<f32, 256>;
+    var<workgroup> tB: array<f32, 256>;
+
+    @compute @workgroup_size(16, 16)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let tx = li.x;
+        let ty = li.y;
+        let v = wg.y * 16u + ty;
+        let h = wg.x * 16u + tx;
+        var acc: f32 = 0.0;
+        let nt = (p.M + 15u) / 16u;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let mr = t * 16u + ty;
+            // A tile stored transposed: tA[vLocal * 16 + k], vLocal = tx, k = ty
+            let vc = wg.y * 16u + tx;
+            var a: f32 = 0.0;
+            if (mr < p.M && vc < p.V) { a = D[mr * p.V + vc]; }
+            tA[tx * 16u + ty] = a;
+            var b: f32 = 0.0;
+            if (mr < p.M && h < p.H) { b = hid[mr * p.H + h]; }
+            tB[ty * 16u + tx] = b;
+            workgroupBarrier();
+            for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                acc = acc + tA[ty * 16u + kk] * tB[kk * 16u + tx];
+            }
+            workgroupBarrier();
+        }
+        if (v < p.V && h < p.H) {
+            gO[v * p.H + h] = gO[v * p.H + h] + acc;
+        }
+    }
+    `;
+
+    // gOB[v] += sum_m D[m,v]
+        const WGSL_GOB = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> D: array<f32>;
+    @group(0) @binding(2) var<storage, read_write> gOB: array<f32>;
+
+    @compute @workgroup_size(64)
+    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+        let v = gid.x;
+        if (v >= p.V) { return; }
+        var acc: f32 = 0.0;
+        for (var m = 0u; m < p.M; m = m + 1u) { acc = acc + D[m * p.V + v]; }
+        gOB[v] = gOB[v] + acc;
+    }
+    `;
+
+        const WGSL = {logits: WGSL_LOGITS, softmax: WGSL_SOFTMAX, dh: WGSL_DH, go: WGSL_GO, gob: WGSL_GOB};
+
+    // ------------------------------------------------------------------
+    // CPU references (Float64, the SAME arithmetic as MyAI.js)
+    // ------------------------------------------------------------------
+
+    // Output layer for M positions. Mirrors logitsFlat + softmaxDeltaInPlace
+    // + outputGradBlock1 from MyAI.js. hidden: Float64Array(M*H).
+        function cpuOutputLayerReference(oW, oB, V, H, hidden, targets) {
+            const M = targets.length;
+            const logits = new Float64Array(M * V);
+            const delta = new Float64Array(M * V);
+            const lossPerRow = new Float64Array(M);
+            const dH = new Float64Array(M * H);
+            const gO = new Float64Array(V * H);
+            const gOB = new Float64Array(V);
+            const buf = new Float64Array(V);
+
+            for (let m = 0; m < M; m++) {
+                const hb = m * H;
+                for (let token = 0; token < V; token++) {
+                    if (token === PAD || token === BOS) { buf[token] = 0; continue; }
+                    let score = oB[token];
+                    const o = token * H;
+                    for (let h = 0; h < H; h++) score += oW[o + h] * hidden[hb + h];
+                    buf[token] = score;
+                }
+                logits.set(buf, m * V);
+
+                // softmaxDeltaInPlace
+                let maximum = -Infinity;
+                for (let i = 0; i < V; i++) {
+                    if (i === PAD || i === BOS) continue;
+                    if (buf[i] > maximum) maximum = buf[i];
+                }
+                let total = 0;
+                for (let i = 0; i < V; i++) {
+                    if (i === PAD || i === BOS) { buf[i] = 0; continue; }
+                    const value = Math.exp(buf[i] - maximum);
+                    buf[i] = value;
+                    total += value;
+                }
+                const inverseTotal = 1 / total;
+                for (let i = 0; i < V; i++) buf[i] *= inverseTotal;
+                const target = targets[m];
+                lossPerRow[m] = -Math.log(Math.max(buf[target], 1e-12));
+                buf[target] -= 1;
+                delta.set(buf, m * V);
+
+                // outputGradBlock1
+                for (let token = 0; token < V; token++) {
+                    if (token === PAD || token === BOS) continue;
+                    const d = buf[token];
+                    if (d === 0) continue;
+                    gOB[token] += d;
+                    const o = token * H;
+                    for (let h = 0; h < H; h++) {
+                        gO[o + h] += d * hidden[hb + h];
+                        dH[hb + h] += oW[o + h] * d;
+                    }
+                }
+            }
+            let lossSum = 0;
+            for (let m = 0; m < M; m++) lossSum += lossPerRow[m];
+
+            // `delta` keeps MyAI's raw buffer (a PAD/BOS target leaves -1 in its own
+            // column, which the gradient loop then skips). `deltaEffective` is what
+            // actually reaches the gradients: PAD/BOS columns are always 0. This is
+            // the array the GPU result should be compared with.
+            const deltaEffective = delta.slice();
+            for (let m = 0; m < M; m++) {
+                deltaEffective[m * V + PAD] = 0;
+                deltaEffective[m * V + BOS] = 0;
+            }
+            return {logits, delta, deltaEffective, lossPerRow, lossSum, dH, gO, gOB};
+        }
+
+    // Port of MyAI.gruStepFlat: hidden states for tokenIDs[0 .. T-1],
+    // T = tokenIDs.length - 1. Returns Float64Array(T*H) laid out like ws.Hs.
+    // f: {E, H, emb, uW, uR, uB, rW, rR, rB, cW, cR, cB} (Float64Arrays).
+        function cpuGRUForward(f, tokenIDs) {
+            const H = f.H, E = f.E;
+            const T = tokenIDs.length - 1;
+            const Hs = new Float64Array(T * H);
+            const Z = new Float64Array(H), RH = new Float64Array(H);
+            const sig = x => {
+                if (x >= 0) return 1 / (1 + Math.exp(-x));
+                const e = Math.exp(x);
+                return e / (1 + e);
+            };
+            const prev = new Float64Array(H);
+            for (let t = 0; t < T; t++) {
+                const eo = tokenIDs[t] * E;
+                for (let h = 0; h < H; h++) {
+                    let uv = f.uB[h], rv = f.rB[h];
+                    const we = h * E, wh = h * H;
+                    for (let e = 0; e < E; e++) {
+                        const x = f.emb[eo + e];
+                        uv += f.uW[we + e] * x;
+                        rv += f.rW[we + e] * x;
+                    }
+                    for (let j = 0; j < H; j++) {
+                        const pj = prev[j];
+                        uv += f.uR[wh + j] * pj;
+                        rv += f.rR[wh + j] * pj;
+                    }
+                    Z[h] = sig(uv);
+                    RH[h] = sig(rv) * prev[h];
+                }
+                for (let h = 0; h < H; h++) {
+                    let cv = f.cB[h];
+                    const we = h * E, wh = h * H;
+                    for (let e = 0; e < E; e++) cv += f.cW[we + e] * f.emb[eo + e];
+                    for (let j = 0; j < H; j++) cv += f.cR[wh + j] * RH[j];
+                    const n = Math.tanh(cv);
+                    Hs[t * H + h] = Z[h] * prev[h] + (1 - Z[h]) * n;
+                }
+                for (let h = 0; h < H; h++) prev[h] = Hs[t * H + h];
+            }
+            return Hs;
+        }
+
+    // ------------------------------------------------------------------
+    // Packing helpers: sequences -> masked positions -> back to dhOut
+    // ------------------------------------------------------------------
+
+    // seqs: [{Hs: Float64Array(T*H), tokenIDs, mask?}]
+    // mask[t] = 1 means "predicting tokenIDs[t+1] is part of the loss".
+        function packMaskedPositions(seqs, H) {
+            let M = 0;
+            for (const s of seqs) {
+                const T = s.tokenIDs.length - 1;
+                for (let t = 0; t < T; t++) if (!s.mask || s.mask[t] === 1) M++;
+            }
+            const hidden = new Float64Array(M * H);
+            const targets = new Uint32Array(M);
+            const seqIndex = new Int32Array(M);
+            const tIndex = new Int32Array(M);
+            const targetsPerSeq = new Int32Array(seqs.length);
+            let r = 0;
+            for (let i = 0; i < seqs.length; i++) {
+                const s = seqs[i];
+                const T = s.tokenIDs.length - 1;
+                for (let t = 0; t < T; t++) {
+                    if (s.mask && s.mask[t] !== 1) continue;
+                    hidden.set(s.Hs.subarray(t * H, (t + 1) * H), r * H);
+                    targets[r] = s.tokenIDs[t + 1];
+                    seqIndex[r] = i;
+                    tIndex[r] = t;
+                    targetsPerSeq[i]++;
+                    r++;
+                }
+            }
+            return {M, H, hidden, targets, seqIndex, tIndex, targetsPerSeq};
+        }
+
+    // Returns one Float64Array(T*H) per sequence: zero everywhere except the
+    // masked positions, which receive dH (same layout as MyAI's dhOut).
+        function scatterDhOut(dH, pack, seqs) {
+            const H = pack.H;
+            const out = seqs.map(s => new Float64Array((s.tokenIDs.length - 1) * H));
+            for (let r = 0; r < pack.M; r++) {
+                const arr = out[pack.seqIndex[r]];
+                const base = pack.tIndex[r] * H;
+                for (let h = 0; h < H; h++) arr[base + h] = dH[r * H + h];
+            }
+            return out;
+        }
+
+    // Max abs error (and normalised by the reference's max magnitude).
+        function compareArrays(name, got, ref, tol) {
+            let maxAbs = 0, maxRef = 0, at = -1, bad = 0;
+            for (let i = 0; i < ref.length; i++) {
+                const d = Math.abs(got[i] - ref[i]);
+                if (!(d <= maxAbs)) { maxAbs = d; at = i; }
+                if (Math.abs(ref[i]) > maxRef) maxRef = Math.abs(ref[i]);
+                if (!Number.isFinite(got[i])) bad++;
+            }
+            const normalised = maxAbs / Math.max(maxRef, 1e-12);
+            const limit = tol === undefined ? 1e-4 : tol;
+            return {name, maxAbs, maxRef, normalised, at, nonFinite: bad, tol: limit,
+                pass: bad === 0 && Number.isFinite(maxAbs) && normalised <= limit};
+        }
+
+    // ------------------------------------------------------------------
+    // The GPU engine
+    // ------------------------------------------------------------------
+        class MyAIGPU {
+            // Reports what this JavaScript environment can do. Run it from inside
+            // the real extension runtime (not DevTools) to see what you actually get.
+            static async probeRuntime() {
+                const g = typeof globalThis !== "undefined" ? globalThis : {};
+                const r = {
+                    hasNavigator: typeof navigator !== "undefined",
+                    hasNavigatorGPU: typeof navigator !== "undefined" && !!navigator.gpu,
+                    isSecureContext: !!g.isSecureContext,
+                    crossOriginIsolated: !!g.crossOriginIsolated,
+                    inWorker: typeof WorkerGlobalScope !== "undefined" &&
+                        typeof self !== "undefined" && self instanceof WorkerGlobalScope,
+                    inIframe: (() => { try { return g.self !== g.top; } catch (e) { return true; } })(),
+                    scratchPresent: typeof Scratch !== "undefined",
+                    unsandboxed: (typeof Scratch !== "undefined" && Scratch.extensions)
+                        ? !!Scratch.extensions.unsandboxed : null,
+                    userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+                    adapter: null, features: [], limits: null, smokeTest: null, error: null
+                };
+                if (!r.hasNavigatorGPU) { r.error = "navigator.gpu is not available here."; return r; }
+                try {
+                    const adapter = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
+                    if (!adapter) { r.error = "requestAdapter() returned null (no usable GPU / blocked)."; return r; }
+                    let info = adapter.info || null;
+                    if (!info && adapter.requestAdapterInfo) { try { info = await adapter.requestAdapterInfo(); } catch (e) { /* ignore */ } }
+                    r.adapter = info ? {vendor: info.vendor, architecture: info.architecture,
+                        device: info.device, description: info.description} : "unknown";
+                    r.features = Array.from(adapter.features || []);
+                    const L = adapter.limits;
+                    r.limits = {
+                        maxStorageBufferBindingSize: L.maxStorageBufferBindingSize,
+                        maxBufferSize: L.maxBufferSize,
+                        maxComputeWorkgroupStorageSize: L.maxComputeWorkgroupStorageSize,
+                        maxComputeInvocationsPerWorkgroup: L.maxComputeInvocationsPerWorkgroup,
+                        maxComputeWorkgroupsPerDimension: L.maxComputeWorkgroupsPerDimension,
+                        maxStorageBuffersPerShaderStage: L.maxStorageBuffersPerShaderStage
+                    };
+                    const device = await adapter.requestDevice();
+                    // Smoke test: out[i] = in[i] * 2 + 1
+                    const mod = device.createShaderModule({code: /* wgsl */`
+    @group(0) @binding(0) var<storage, read_write> d: array<f32>;
+    @compute @workgroup_size(64)
+    fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+        if (g.x < arrayLength(&d)) { d[g.x] = d[g.x] * 2.0 + 1.0; }
+    }`});
+                    const info2 = await mod.getCompilationInfo();
+                    const errs = info2.messages.filter(m => m.type === "error");
+                    if (errs.length) throw new Error("WGSL compile error: " + errs.map(e => e.message).join("; "));
+                    const pipe = device.createComputePipeline({layout: "auto", compute: {module: mod, entryPoint: "main"}});
+                    const n = 256;
+                    const buf = device.createBuffer({size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+                    const stage = device.createBuffer({size: n * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+                    const inp = new Float32Array(n); for (let i = 0; i < n; i++) inp[i] = i;
+                    device.queue.writeBuffer(buf, 0, inp);
+                    const bg = device.createBindGroup({layout: pipe.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: buf}}]});
+                    const enc = device.createCommandEncoder();
+                    const pass = enc.beginComputePass();
+                    pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(n / 64); pass.end();
+                    enc.copyBufferToBuffer(buf, 0, stage, 0, n * 4);
+                    device.queue.submit([enc.finish()]);
+                    await stage.mapAsync(GPUMapMode.READ);
+                    const out = new Float32Array(stage.getMappedRange().slice(0));
+                    stage.unmap();
+                    let ok = true;
+                    for (let i = 0; i < n; i++) if (out[i] !== i * 2 + 1) { ok = false; break; }
+                    r.smokeTest = ok ? "PASS" : "FAIL (wrong values)";
+                    buf.destroy(); stage.destroy(); device.destroy();
+                } catch (e) {
+                    r.error = String(e && e.message || e);
+                }
+                return r;
+            }
+
+            // opts: {V, H, maxPositions=2048, log=console.log}
+            static async create(opts) {
+                if (typeof navigator === "undefined" || !navigator.gpu) {
+                    throw new Error("WebGPU (navigator.gpu) is not available in this environment.");
+                }
+                const adapter = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
+                if (!adapter) throw new Error("No WebGPU adapter available.");
+                const device = await adapter.requestDevice();
+                const self = new MyAIGPU(device, adapter, opts);
+                await self._init();
+                return self;
+            }
+
+            constructor(device, adapter, opts) {
+                this.device = device;
+                this.adapter = adapter;
+                this.V = opts.V;
+                this.H = opts.H;
+                this.log = opts.log || (() => {});
+                const lim = device.limits;
+                const maxBind = Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize);
+                let maxP = Math.max(1, opts.maxPositions || 2048);
+                maxP = Math.min(maxP, Math.floor(maxBind / (this.V * 4)));
+                if (this.V * this.H * 4 > maxBind) {
+                    throw new Error("Output weights (" + (this.V * this.H * 4) + " bytes) exceed the device's buffer limit (" + maxBind + ").");
+                }
+                if (maxP < 1) throw new Error("Vocabulary too large for one logits row on this device.");
+                this.maxPositions = maxP;
+                this.errors = [];
+                device.addEventListener && device.addEventListener("uncapturederror", e => {
+                    this.errors.push(String(e.error && e.error.message || e.error));
+                });
+                this.weightsLoaded = false;
+                this.destroyed = false;
+            }
+
+            async _module(name, code) {
+                const mod = this.device.createShaderModule({code, label: name});
+                const info = await mod.getCompilationInfo();
+                const errs = info.messages.filter(m => m.type === "error");
+                if (errs.length) {
+                    throw new Error("WGSL compile error in '" + name + "':\n" +
+                        errs.map(e => "  line " + e.lineNum + ":" + e.linePos + "  " + e.message).join("\n"));
+                }
+                return mod;
+            }
+
+            async _init() {
+                const d = this.device, V = this.V, H = this.H, P = this.maxPositions;
+                const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
+                const mk = (size, usage, label) => d.createBuffer({size: Math.max(16, Math.ceil(size / 4) * 4), usage, label});
+
+                this.b = {
+                    uni: mk(16, GPUBufferUsage.UNIFORM | CD, "params"),
+                    hid: mk(P * H * 4, S | CD, "hidden"),
+                    tgt: mk(P * 4, S | CD, "targets"),
+                    W: mk(V * H * 4, S | CD | CS, "outW"),
+                    B: mk(V * 4, S | CD | CS, "outB"),
+                    L: mk(P * V * 4, S | CD | CS, "logits/delta"),
+                    loss: mk(P * 4, S | CS, "lossPerRow"),
+                    dH: mk(P * H * 4, S | CS, "dH"),
+                    gO: mk(V * H * 4, S | CD | CS, "gradOutW"),
+                    gOB: mk(V * 4, S | CD | CS, "gradOutB")
+                };
+                this.staging = mk((P * H + P) * 4, GPUBufferUsage.MAP_READ | CD, "staging");
+
+                const pipe = async (name, code) => {
+                    const module = await this._module(name, code);
+                    return d.createComputePipeline({layout: "auto", compute: {module, entryPoint: "main"}, label: name});
+                };
+                this.pipes = {
+                    logits: await pipe("logits", WGSL.logits),
+                    softmax: await pipe("softmax", WGSL.softmax),
+                    dh: await pipe("dh", WGSL.dh),
+                    go: await pipe("go", WGSL.go),
+                    gob: await pipe("gob", WGSL.gob)
+                };
+                const bg = (pipeline, buffers) => d.createBindGroup({
+                    layout: pipeline.getBindGroupLayout(0),
+                    entries: buffers.map((buffer, i) => ({binding: i, resource: {buffer}}))
+                });
+                const b = this.b;
+                this.groups = {
+                    logits: bg(this.pipes.logits, [b.uni, b.hid, b.W, b.B, b.L]),
+                    softmax: bg(this.pipes.softmax, [b.uni, b.tgt, b.L, b.loss]),
+                    dh: bg(this.pipes.dh, [b.uni, b.L, b.W, b.dH]),
+                    go: bg(this.pipes.go, [b.uni, b.L, b.hid, b.gO]),
+                    gob: bg(this.pipes.gob, [b.uni, b.L, b.gOB])
+                };
+                this.clearGradients();
+            }
+
+            // oW: V*H row-major (Float64Array/Float32Array), oB: V.
+            uploadOutputWeights(oW, oB) {
+                if (oW.length !== this.V * this.H || oB.length !== this.V) {
+                    throw new Error("Output weight/bias size does not match this GPU engine (V=" + this.V + ", H=" + this.H + ").");
+                }
+                this.device.queue.writeBuffer(this.b.W, 0, new Float32Array(oW));
+                this.device.queue.writeBuffer(this.b.B, 0, new Float32Array(oB));
+                this.weightsLoaded = true;
+            }
+
+            clearGradients() {
+                const enc = this.device.createCommandEncoder();
+                enc.clearBuffer(this.b.gO);
+                enc.clearBuffer(this.b.gOB);
+                this.device.queue.submit([enc.finish()]);
+            }
+
+            async _readBuffer(buffer, bytes) {
+                const tmp = this.device.createBuffer({size: Math.ceil(bytes / 4) * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+                const enc = this.device.createCommandEncoder();
+                enc.copyBufferToBuffer(buffer, 0, tmp, 0, Math.ceil(bytes / 4) * 4);
+                this.device.queue.submit([enc.finish()]);
+                await tmp.mapAsync(GPUMapMode.READ);
+                const out = new Float32Array(tmp.getMappedRange().slice(0, bytes));
+                tmp.unmap();
+                tmp.destroy();
+                return out;
+            }
+
+            // Accumulated gradient SUMS since the last clearGradients().
+            async readGradients() {
+                return {
+                    gO: await this._readBuffer(this.b.gO, this.V * this.H * 4),
+                    gOB: await this._readBuffer(this.b.gOB, this.V * 4)
+                };
+            }
+
+            async readWeights() {
+                return {
+                    oW: await this._readBuffer(this.b.W, this.V * this.H * 4),
+                    oB: await this._readBuffer(this.b.B, this.V * 4)
+                };
+            }
+
+            // hidden: Float64Array|Float32Array (M*H), targets: Uint32Array|Int32Array (M).
+            // opts.capture = true also returns logits and delta (M*V each) for parity tests.
+            // Adds to the resident gradients (gO, gOB) and returns per-batch results.
+            async outputLayerBatch(hidden, targets, opts) {
+                if (!this.weightsLoaded) throw new Error("Call uploadOutputWeights() first.");
+                const capture = !!(opts && opts.capture);
+                const V = this.V, H = this.H, d = this.device, b = this.b;
+                const M = targets.length;
+                if (hidden.length !== M * H) throw new Error("hidden must have M*H entries.");
+
+                const lossPerRow = new Float32Array(M);
+                const dH = new Float32Array(M * H);
+                const logits = capture ? new Float32Array(M * V) : null;
+                const delta = capture ? new Float32Array(M * V) : null;
+                const timings = {submitMs: 0, gpuWaitMs: 0, readbackMs: 0, totalMs: 0, chunks: 0};
+                const tStart = now();
+
+                for (let start = 0; start < M; start += this.maxPositions) {
+                    const m = Math.min(this.maxPositions, M - start);
+                    const t0 = now();
+                    d.queue.writeBuffer(b.hid, 0, new Float32Array(hidden.subarray(start * H, (start + m) * H)));
+                    d.queue.writeBuffer(b.tgt, 0, new Uint32Array(targets.subarray(start, start + m)));
+                    d.queue.writeBuffer(b.uni, 0, new Uint32Array([m, V, H, 0]));
+
+                    const enc = d.createCommandEncoder();
+                    const run = (name, x, y) => {
+                        const pass = enc.beginComputePass();
+                        pass.setPipeline(this.pipes[name]);
+                        pass.setBindGroup(0, this.groups[name]);
+                        pass.dispatchWorkgroups(x, y || 1, 1);
+                        pass.end();
+                    };
+                    run("logits", Math.ceil(V / 16), Math.ceil(m / 16));
+                    let dbgLogits = null, dbgDelta = null;
+                    if (capture) {
+                        dbgLogits = d.createBuffer({size: m * V * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+                        enc.copyBufferToBuffer(b.L, 0, dbgLogits, 0, m * V * 4);
+                    }
+                    run("softmax", m, 1);
+                    if (capture) {
+                        dbgDelta = d.createBuffer({size: m * V * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+                        enc.copyBufferToBuffer(b.L, 0, dbgDelta, 0, m * V * 4);
+                    }
+                    run("dh", Math.ceil(H / 16), Math.ceil(m / 16));
+                    run("go", Math.ceil(H / 16), Math.ceil(V / 16));
+                    run("gob", Math.ceil(V / 64), 1);
+                    enc.copyBufferToBuffer(b.dH, 0, this.staging, 0, m * H * 4);
+                    enc.copyBufferToBuffer(b.loss, 0, this.staging, m * H * 4, m * 4);
+                    d.queue.submit([enc.finish()]);
+                    const t1 = now();
+                    await d.queue.onSubmittedWorkDone();
+                    const t2 = now();
+                    await this.staging.mapAsync(GPUMapMode.READ, 0, (m * H + m) * 4);
+                    const mapped = new Float32Array(this.staging.getMappedRange(0, (m * H + m) * 4));
+                    dH.set(mapped.subarray(0, m * H), start * H);
+                    lossPerRow.set(mapped.subarray(m * H, m * H + m), start);
+                    this.staging.unmap();
+                    if (capture) {
+                        await dbgLogits.mapAsync(GPUMapMode.READ);
+                        logits.set(new Float32Array(dbgLogits.getMappedRange()), start * V);
+                        dbgLogits.unmap(); dbgLogits.destroy();
+                        await dbgDelta.mapAsync(GPUMapMode.READ);
+                        delta.set(new Float32Array(dbgDelta.getMappedRange()), start * V);
+                        dbgDelta.unmap(); dbgDelta.destroy();
+                    }
+                    const t3 = now();
+                    timings.submitMs += t1 - t0;
+                    timings.gpuWaitMs += t2 - t1;
+                    timings.readbackMs += t3 - t2;
+                    timings.chunks++;
+                }
+                timings.totalMs = now() - tStart;
+
+                let lossSum = 0;
+                for (let i = 0; i < M; i++) lossSum += lossPerRow[i];
+                if (this.errors.length) throw new Error("WebGPU reported errors:\n" + this.errors.join("\n"));
+                return {M, lossSum, lossPerRow, dH, logits, delta, timings};
+            }
+
+            destroy() {
+                if (this.destroyed) return;
+                this.destroyed = true;
+                for (const k of Object.keys(this.b)) this.b[k].destroy();
+                this.staging.destroy();
+                this.device.destroy();
+            }
+        }
+
+        return {
+            MyAIGPU, WGSL, PAD, BOS,
+            cpuOutputLayerReference, cpuGRUForward,
+            packMaskedPositions, scatterDhOut, compareArrays
+        };
+    })();
+
+
+
+    // ---------------------------------------------------------------------
+    // GPU helpers used by the GPU blocks
+    // ---------------------------------------------------------------------
+    async function gpuProbe() {
+        const r = await MyAIGPUKit.MyAIGPU.probeRuntime();
+        r.extensionRuntime = {
+            unsandboxed: !!(Scratch.extensions && Scratch.extensions.unsandboxed),
+            inWorker: r.inWorker, inIframe: r.inIframe,
+            isSecureContext: r.isSecureContext, crossOriginIsolated: r.crossOriginIsolated
+        };
+        return r;
+    }
+
+    function gpuRng(a) {
+        return function () {
+            a |= 0; a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) / 4294967296;
+        };
+    }
+
+    // Small synthetic GPU-vs-CPU parity check run inside THIS runtime
+    // (V=1000, H=48, 16 sequences, PAD/BOS targets, masked prompt prefix).
+    async function gpuSelfTest() {
+        const T = MyAIGPUKit;
+        const V = 1000, H = 48, B = 16, TOL = 1e-4;
+        const rand = gpuRng(2024);
+        const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+        const oW = Float64Array.from({length: V * H}, () => gauss() * 0.3);
+        const oB = Float64Array.from({length: V}, () => gauss() * 0.1);
+        const seqs = [];
+        for (let i = 0; i < B; i++) {
+            const L = 14 + Math.floor(rand() * 35);
+            const tokenIDs = Array.from({length: L}, () => 3 + Math.floor(rand() * (V - 3)));
+            const Tn = L - 1, prompt = Math.floor(Tn * 0.4);
+            const mask = Int8Array.from({length: Tn}, (_, t) => t >= prompt ? 1 : 0);
+            if (i === 1 && Tn > prompt + 2) { tokenIDs[prompt + 1] = 0; tokenIDs[prompt + 2] = 2; }
+            if (i === 2) mask.fill(0);
+            const Hs = new Float64Array(Tn * H);
+            for (let k = 0; k < Hs.length; k++) Hs[k] = Math.tanh(gauss() * 1.2);
+            seqs.push({Hs, tokenIDs, mask});
+        }
+        const pack = T.packMaskedPositions(seqs, H);
+        const ref = T.cpuOutputLayerReference(oW, oB, V, H, pack.hidden, pack.targets);
+
+        const gpu = await T.MyAIGPU.create({V, H, maxPositions: 4096});
+        try {
+            gpu.uploadOutputWeights(oW, oB);
+            gpu.clearGradients();
+            const res = await gpu.outputLayerBatch(pack.hidden, pack.targets, {capture: true});
+            const grads = await gpu.readGradients();
+            const checks = [
+                T.compareArrays("logits", res.logits, ref.logits, TOL),
+                T.compareArrays("softmax gradient", res.delta, ref.deltaEffective, TOL),
+                T.compareArrays("loss", res.lossPerRow, ref.lossPerRow, TOL),
+                T.compareArrays("dH", res.dH, ref.dH, TOL),
+                T.compareArrays("gO", grads.gO, ref.gO, TOL),
+                T.compareArrays("gOB", grads.gOB, ref.gOB, TOL)
+            ];
+            let padBosExact = true;
+            for (let m = 0; m < pack.M; m++) for (const c of [T.PAD, T.BOS]) {
+                if (res.logits[m * V + c] !== 0 || res.delta[m * V + c] !== 0) padBosExact = false;
+            }
+            for (const c of [T.PAD, T.BOS]) {
+                if (grads.gOB[c] !== 0) padBosExact = false;
+                for (let h = 0; h < H; h++) if (grads.gO[c * H + h] !== 0) padBosExact = false;
+            }
+            const dh = T.scatterDhOut(res.dH, pack, seqs);
+            let promptZero = true;
+            for (let i = 0; i < seqs.length; i++) {
+                for (let t = 0; t < seqs[i].mask.length; t++) {
+                    if (seqs[i].mask[t] === 1) continue;
+                    for (let h = 0; h < H; h++) if (dh[i][t * H + h] !== 0) promptZero = false;
+                }
+            }
+            const ok = checks.every(c => c.pass) && padBosExact && promptZero;
+            const tm = res.timings;
+            return {
+                result: ok ? "PASS" : "FAIL",
+                vocabulary: V, hiddenSize: H, positions: pack.M,
+                worstNormalisedError: Math.max(...checks.map(c => c.normalised)),
+                limit: TOL,
+                padBosExactlyZero: padBosExact,
+                promptPositionsExactlyZero: promptZero,
+                failingChecks: checks.filter(c => !c.pass).map(c => c.name),
+                gpuEndToEndMs: +tm.totalMs.toFixed(2),
+                submitMs: +tm.submitMs.toFixed(2),
+                gpuWaitMs: +tm.gpuWaitMs.toFixed(2),
+                readbackMs: +tm.readbackMs.toFixed(2)
+            };
+        } finally {
+            gpu.destroy();
+        }
     }
 
     class MyAI {
@@ -579,6 +1391,27 @@
                             TRAIN: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"}]'},
                             VALIDATION: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"my name is gef"}]'}
                         }
+                    },
+
+                    // GPU (experimental): WebGPU output layer, stage 1.
+                    {
+                        blockType: Scratch.BlockType.LABEL,
+                        text: "GPU (experimental)"
+                    },
+                    {
+                        opcode: "gpuStatus",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "GPU status"
+                    },
+                    {
+                        opcode: "gpuDetails",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "GPU details"
+                    },
+                    {
+                        opcode: "gpuSelfTest",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "GPU output-layer self-test"
                     }
                 ]
             };
@@ -5623,6 +6456,32 @@
 
                 return result.trainedModel;
             });
+        }
+
+        // ==================================================
+        // GPU BLOCKS (experimental; the CPU engine is unchanged)
+        // ==================================================
+
+        gpuStatus() {
+            return this.reportAsync(async () => {
+                const r = await gpuProbe();
+                const ok = r.smokeTest === "PASS";
+                return {
+                    webgpu: ok ? "OK" : "NOT WORKING",
+                    unsandboxed: r.extensionRuntime.unsandboxed,
+                    inWorker: r.extensionRuntime.inWorker,
+                    adapter: r.adapter,
+                    problem: ok ? undefined : (r.error || r.smokeTest)
+                };
+            });
+        }
+
+        gpuDetails() {
+            return this.reportAsync(() => gpuProbe());
+        }
+
+        gpuSelfTest() {
+            return this.reportAsync(() => gpuSelfTest());
         }
     }
 
