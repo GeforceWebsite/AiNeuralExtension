@@ -3135,9 +3135,43 @@
             const repetitionCounts = new Map();
             let stoppedByEOS = false;
             let stoppedByRepetitionGuard = false;
+            let rawTop5Logged = false;
+            const rawPredictionProbabilities = new Float64Array(V);
 
             for (let genStep = 0; genStep < maxTokens; genStep++) {
                 this.logitsFlat(f, ws.Hs, slot * H, logits);
+
+                // Always show the model's genuine first-step predictions before
+                // repetition penalties or hard bans change the generation scores.
+                // This diagnostic does not alter logits, weights, or token selection.
+                if (!rawTop5Logged) {
+                    this.softmaxFlat(logits, rawPredictionProbabilities, V);
+
+                    const rawTop5 = [];
+                    for (let tokenID = 0; tokenID < V; tokenID++) {
+                        // PAD and BOS are excluded by softmax and are not useful
+                        // as generated response tokens.
+                        if (tokenID === 0 || tokenID === 2) continue;
+                        rawTop5.push({
+                            rank: 0,
+                            token: vocabulary.tokens[tokenID],
+                            tokenID,
+                            probability: rawPredictionProbabilities[tokenID]
+                        });
+                    }
+
+                    rawTop5.sort((a, b) => b.probability - a.probability);
+                    const displayedTop5 = rawTop5.slice(0, 5);
+                    for (let i = 0; i < displayedTop5.length; i++) {
+                        displayedTop5[i].rank = i + 1;
+                    }
+
+                    console.log(
+                        "GEF RAW TOP-5 NEXT-TOKEN PREDICTIONS (before penalties/bans):",
+                        displayedTop5
+                    );
+                    rawTop5Logged = true;
+                }
 
                 for (const [tokenID, count] of repetitionCounts.entries()) {
                     if (tokenID !== 3) logits[tokenID] -= 2.5 + (count - 1) * 1.5;
