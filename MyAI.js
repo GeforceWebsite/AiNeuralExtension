@@ -11,7 +11,7 @@
                 color2: "#285B9B",
                 color3: "#194477",
                 blocks: [
-                    // ORIGINAL NEURAL-NETWORK BLOCKS
+                    // Original neural-network blocks.
                     {
                         opcode: "calculateNeuron",
                         blockType: Scratch.BlockType.REPORTER,
@@ -28,25 +28,19 @@
                         opcode: "relu",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "ReLU [X]",
-                        arguments: {
-                            X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
-                        }
+                        arguments: {X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
                     },
                     {
                         opcode: "sigmoid",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "sigmoid [X]",
-                        arguments: {
-                            X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
-                        }
+                        arguments: {X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
                     },
                     {
                         opcode: "tanh",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "tanh [X]",
-                        arguments: {
-                            X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
-                        }
+                        arguments: {X: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
                     },
                     {
                         opcode: "calculateLayer",
@@ -140,7 +134,7 @@
                         }
                     },
 
-                    // TEXT AND VOCABULARY BLOCKS
+                    // Text and vocabulary blocks from 0.6A.
                     {
                         opcode: "tokenizeText",
                         blockType: Scratch.BlockType.REPORTER,
@@ -205,7 +199,7 @@
                         }
                     },
 
-                    // EMBEDDING BLOCKS
+                    // Embedding blocks from 0.6B.
                     {
                         opcode: "createEmbeddings",
                         blockType: Scratch.BlockType.REPORTER,
@@ -274,7 +268,7 @@
                         }
                     },
 
-                    // RECURRENT LANGUAGE-MODEL BLOCKS
+                    // Recurrent language-model blocks, upgraded to GRU in 0.7.
                     {
                         opcode: "createSequenceModel",
                         blockType: Scratch.BlockType.REPORTER,
@@ -324,7 +318,7 @@
                             RESULT: {
                                 type: Scratch.ArgumentType.STRING,
                                 defaultValue: "{}"
-                            }
+                                }
                         }
                     },
                     {
@@ -362,6 +356,7 @@
                             MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
                         }
                     },
+                    // Text generation block, now backed by the GRU model.
                     {
                         opcode: "generateResponse",
                         blockType: Scratch.BlockType.REPORTER,
@@ -430,14 +425,13 @@
             try {
                 return JSON.stringify(callback());
             } catch (error) {
-                console.error("My AI block error:", error);
                 return JSON.stringify({
                     error: error.message || "An unknown error occurred."
                 });
             }
         }
 
-        // Seeded random numbers make experiments reproducible.
+        // Repeatable random numbers make experiments reproducible.
         seededRandom(seed) {
             let state = Math.trunc(seed) >>> 0;
 
@@ -1260,6 +1254,7 @@
                         throw new Error("Gradient values must be finite numbers.");
                     }
 
+                    // The padding token remains zero.
                     if (id !== 0) {
                         updated.values[id][d] -= learningRate * gradient[d];
                     }
@@ -1271,12 +1266,26 @@
         }
 
         // ==================================================
-        // RECURRENT SEQUENCE MODEL (VANILLA RNN)
+        // RECURRENT SEQUENCE MODEL (GRU)
         // ==================================================
 
+        // Stable sigmoid used by the GRU gates.
+        sigmoidValue(value) {
+            if (value >= 0) {
+                return 1 / (1 + Math.exp(-value));
+            }
+
+            const exp = Math.exp(value);
+            return exp / (1 + exp);
+        }
+
+        // Validate the matrices shared by every GRU model.
         validateSequenceModel(model) {
-            if (!model || model.type !== "myai-rnn-v1") {
-                throw new Error("This is not a supported My AI sequence model.");
+            if (!model || model.type !== "myai-gru-v1" || model.modelVersion !== 2) {
+                if (model && model.type === "myai-rnn-v1") {
+                    throw new Error("This is an older RNN model. Run the update sequence model block once to convert it to a GRU before training or generating responses.");
+                }
+                throw new Error("This is not a supported My AI GRU sequence model.");
             }
 
             const V = model.vocabularySize;
@@ -1286,40 +1295,11 @@
             if (!Number.isInteger(V) || V < 4 ||
                 !Number.isInteger(E) || E < 1 ||
                 !Number.isInteger(H) || H < 1) {
-                throw new Error("Model dimensions are invalid.");
+                throw new Error("GRU model dimensions are invalid.");
             }
 
             if (!Array.isArray(model.tokens) || model.tokens.length !== V) {
                 throw new Error("Model vocabulary size does not match its tokens.");
-            }
-
-            if (!Array.isArray(model.embeddings) || model.embeddings.length !== V) {
-                throw new Error("Model embedding count is invalid.");
-            }
-
-            if (!Array.isArray(model.inputWeights) ||
-                model.inputWeights.length !== H) {
-                throw new Error("Model input weights are invalid.");
-            }
-
-            if (!Array.isArray(model.recurrentWeights) ||
-                model.recurrentWeights.length !== H) {
-                throw new Error("Model recurrent weights are invalid.");
-            }
-
-            if (!Array.isArray(model.hiddenBiases) ||
-                model.hiddenBiases.length !== H) {
-                throw new Error("Model hidden biases are invalid.");
-            }
-
-            if (!Array.isArray(model.outputWeights) ||
-                model.outputWeights.length !== V) {
-                throw new Error("Model output weights are invalid.");
-            }
-
-            if (!Array.isArray(model.outputBiases) ||
-                model.outputBiases.length !== V) {
-                throw new Error("Model output biases are invalid.");
             }
 
             const checkMatrix = (matrix, rows, columns, name) => {
@@ -1340,26 +1320,142 @@
                 }
             };
 
-            checkMatrix(model.embeddings, V, E, "Embeddings");
-            checkMatrix(model.inputWeights, H, E, "Input weights");
-            checkMatrix(model.recurrentWeights, H, H, "Recurrent weights");
-            checkMatrix(model.outputWeights, V, H, "Output weights");
-
-            for (const value of model.hiddenBiases) {
-                if (typeof value !== "number" || !Number.isFinite(value)) {
-                    throw new Error("Hidden biases contain an invalid number.");
+            const checkVector = (vector, length, name) => {
+                if (!Array.isArray(vector) || vector.length !== length) {
+                    throw new Error(name + " has the wrong length.");
                 }
-            }
 
-            for (const value of model.outputBiases) {
-                if (typeof value !== "number" || !Number.isFinite(value)) {
-                    throw new Error("Output biases contain an invalid number.");
+                for (const value of vector) {
+                    if (typeof value !== "number" || !Number.isFinite(value)) {
+                        throw new Error(name + " contains an invalid number.");
+                    }
+                }
+            };
+
+            checkMatrix(model.embeddings, V, E, "Embeddings");
+            checkMatrix(model.updateInputWeights, H, E, "Update-gate input weights");
+            checkMatrix(model.updateRecurrentWeights, H, H, "Update-gate recurrent weights");
+            checkVector(model.updateBiases, H, "Update-gate biases");
+            checkMatrix(model.resetInputWeights, H, E, "Reset-gate input weights");
+            checkMatrix(model.resetRecurrentWeights, H, H, "Reset-gate recurrent weights");
+            checkVector(model.resetBiases, H, "Reset-gate biases");
+            checkMatrix(model.candidateInputWeights, H, E, "Candidate input weights");
+            checkMatrix(model.candidateRecurrentWeights, H, H, "Candidate recurrent weights");
+            checkVector(model.candidateBiases, H, "Candidate biases");
+            checkMatrix(model.outputWeights, V, H, "Output weights");
+            checkVector(model.outputBiases, V, "Output biases");
+
+            for (let i = 0; i < model.tokens.length; i++) {
+                if (typeof model.tokens[i] !== "string" || model.tokens[i].length === 0) {
+                    throw new Error("Model contains an invalid vocabulary token at ID " + i + ".");
                 }
             }
 
             return true;
         }
 
+        // A checked validator for the previous vanilla-RNN format.
+        // It is used only by the one-time RNN-to-GRU conversion path.
+        validateLegacyRNNModel(model) {
+            if (!model || model.type !== "myai-rnn-v1") {
+                throw new Error("The model is neither a supported GRU nor a legacy RNN.");
+            }
+
+            const V = model.vocabularySize;
+            const E = model.embeddingDimensions;
+            const H = model.hiddenSize;
+
+            if (!Number.isInteger(V) || V < 4 ||
+                !Number.isInteger(E) || E < 1 ||
+                !Number.isInteger(H) || H < 1) {
+                throw new Error("Legacy RNN model dimensions are invalid.");
+            }
+
+            const checkMatrix = (matrix, rows, columns, name) => {
+                if (!Array.isArray(matrix) || matrix.length !== rows) {
+                    throw new Error(name + " has the wrong row count.");
+                }
+                for (const row of matrix) {
+                    if (!Array.isArray(row) || row.length !== columns ||
+                        row.some(value => typeof value !== "number" || !Number.isFinite(value))) {
+                        throw new Error(name + " contains an invalid row.");
+                    }
+                }
+            };
+
+            if (!Array.isArray(model.tokens) || model.tokens.length !== V) {
+                throw new Error("Legacy RNN token list is invalid.");
+            }
+
+            checkMatrix(model.embeddings, V, E, "Legacy embeddings");
+            checkMatrix(model.inputWeights, H, E, "Legacy input weights");
+            checkMatrix(model.recurrentWeights, H, H, "Legacy recurrent weights");
+            checkMatrix(model.outputWeights, V, H, "Legacy output weights");
+
+            if (!Array.isArray(model.hiddenBiases) || model.hiddenBiases.length !== H ||
+                model.hiddenBiases.some(value => typeof value !== "number" || !Number.isFinite(value))) {
+                throw new Error("Legacy hidden biases are invalid.");
+            }
+
+            if (!Array.isArray(model.outputBiases) || model.outputBiases.length !== V ||
+                model.outputBiases.some(value => typeof value !== "number" || !Number.isFinite(value))) {
+                throw new Error("Legacy output biases are invalid.");
+            }
+
+            return true;
+        }
+
+        // Performs one GRU recurrence.
+        // z decides how much old memory to keep; r controls how much old memory
+        // is considered when constructing the candidate state.
+        gruForwardStep(embedding, previousHidden, model) {
+            const H = model.hiddenSize;
+            const E = model.embeddingDimensions;
+            const update = new Array(H);
+            const reset = new Array(H);
+            const candidate = new Array(H);
+            const hidden = new Array(H);
+            const resetHidden = new Array(H);
+
+            for (let h = 0; h < H; h++) {
+                let updateValue = model.updateBiases[h];
+                let resetValue = model.resetBiases[h];
+
+                for (let e = 0; e < E; e++) {
+                    updateValue += model.updateInputWeights[h][e] * embedding[e];
+                    resetValue += model.resetInputWeights[h][e] * embedding[e];
+                }
+
+                for (let j = 0; j < H; j++) {
+                    updateValue += model.updateRecurrentWeights[h][j] * previousHidden[j];
+                    resetValue += model.resetRecurrentWeights[h][j] * previousHidden[j];
+                }
+
+                update[h] = this.sigmoidValue(updateValue);
+                reset[h] = this.sigmoidValue(resetValue);
+                resetHidden[h] = reset[h] * previousHidden[h];
+            }
+
+            for (let h = 0; h < H; h++) {
+                let candidateValue = model.candidateBiases[h];
+
+                for (let e = 0; e < E; e++) {
+                    candidateValue += model.candidateInputWeights[h][e] * embedding[e];
+                }
+
+                for (let j = 0; j < H; j++) {
+                    candidateValue += model.candidateRecurrentWeights[h][j] * resetHidden[j];
+                }
+
+                candidate[h] = Math.tanh(candidateValue);
+                hidden[h] = update[h] * previousHidden[h] +
+                    (1 - update[h]) * candidate[h];
+            }
+
+            return {hidden, update, reset, candidate, resetHidden};
+        }
+
+        // Creates a GRU from the supplied vocabulary and embedding table.
         initializeSequenceModel(vocabulary, embeddingTable, hiddenSize, seed) {
             this.validateVocabulary(vocabulary);
             this.validateEmbeddings(embeddingTable);
@@ -1374,8 +1470,7 @@
                 }
             }
 
-            if (!Number.isInteger(hiddenSize) ||
-                hiddenSize < 1 || hiddenSize > 256) {
+            if (!Number.isInteger(hiddenSize) || hiddenSize < 1 || hiddenSize > 256) {
                 throw new Error("Hidden size must be a whole number from 1 to 256.");
             }
 
@@ -1387,8 +1482,8 @@
             const E = embeddingTable.dimensions;
             const H = hiddenSize;
 
-            if (V * H + H * H + H * E > 2000000) {
-                throw new Error("Sequence model is too large for this browser project.");
+            if (V * H + 3 * H * H + 3 * H * E > 2000000) {
+                throw new Error("GRU model is too large for this browser project.");
             }
 
             const random = this.seededRandom(seed);
@@ -1398,44 +1493,51 @@
 
             const makeMatrix = (rows, columns, limit) => {
                 const matrix = [];
-
                 for (let r = 0; r < rows; r++) {
                     const row = [];
-
                     for (let c = 0; c < columns; c++) {
                         row.push((random() * 2 - 1) * limit);
                     }
-
                     matrix.push(row);
                 }
-
                 return matrix;
             };
 
             const model = {
-                type: "myai-rnn-v1",
+                type: "myai-gru-v1",
+                modelVersion: 2,
+                cellType: "GRU",
                 identity: {name: "GEF"},
                 vocabularySize: V,
                 embeddingDimensions: E,
                 hiddenSize: H,
                 tokens: vocabulary.tokens.slice(),
                 embeddings: embeddingTable.values.map(row => row.slice()),
-                inputWeights: makeMatrix(H, E, inputLimit),
-                recurrentWeights: makeMatrix(H, H, recurrentLimit),
-                hiddenBiases: new Array(H).fill(0),
+
+                updateInputWeights: makeMatrix(H, E, inputLimit),
+                updateRecurrentWeights: makeMatrix(H, H, recurrentLimit),
+                updateBiases: new Array(H).fill(0),
+
+                resetInputWeights: makeMatrix(H, E, inputLimit),
+                resetRecurrentWeights: makeMatrix(H, H, recurrentLimit),
+                resetBiases: new Array(H).fill(0),
+
+                candidateInputWeights: makeMatrix(H, E, inputLimit),
+                candidateRecurrentWeights: makeMatrix(H, H, recurrentLimit),
+                candidateBiases: new Array(H).fill(0),
+
                 outputWeights: makeMatrix(V, H, outputLimit),
                 outputBiases: new Array(V).fill(0)
             };
 
             model.embeddings[0] = new Array(E).fill(0);
-
             this.validateSequenceModel(model);
             return model;
         }
 
-        // Synchronizes vocabulary additions without deleting trained weights.
+        // Upgrades a legacy vanilla RNN or synchronizes an existing GRU after
+        // vocabulary growth. Existing learned embeddings/output rows are retained.
         synchronizeSequenceModel(model, vocabulary, embeddingTable, seed) {
-            this.validateSequenceModel(model);
             this.validateVocabulary(vocabulary);
             this.validateEmbeddings(embeddingTable);
 
@@ -1443,17 +1545,64 @@
                 throw new Error("Seed must be a finite number.");
             }
 
-            const oldVocabularySize = model.vocabularySize;
+            let baseModel;
+            let wasLegacyRNN = false;
+
+            if (model && model.type === "myai-rnn-v1") {
+                this.validateLegacyRNNModel(model);
+                wasLegacyRNN = true;
+
+                const H = model.hiddenSize;
+                const E = model.embeddingDimensions;
+                const zeroMatrix = (rows, columns) =>
+                    Array.from({length: rows}, () => new Array(columns).fill(0));
+
+                // The legacy RNN's input/recurrent weights become the GRU's
+                // candidate branch. z≈0 and r≈1 initially reproduce its behavior.
+                baseModel = {
+                    type: "myai-gru-v1",
+                    modelVersion: 2,
+                    cellType: "GRU",
+                    identity: model.identity && typeof model.identity === "object"
+                        ? JSON.parse(JSON.stringify(model.identity))
+                        : {name: "GEF"},
+                    vocabularySize: model.vocabularySize,
+                    embeddingDimensions: E,
+                    hiddenSize: H,
+                    tokens: model.tokens.slice(),
+                    embeddings: model.embeddings.map(row => row.slice()),
+
+                    updateInputWeights: zeroMatrix(H, E),
+                    updateRecurrentWeights: zeroMatrix(H, H),
+                    updateBiases: new Array(H).fill(-5),
+
+                    resetInputWeights: zeroMatrix(H, E),
+                    resetRecurrentWeights: zeroMatrix(H, H),
+                    resetBiases: new Array(H).fill(5),
+
+                    candidateInputWeights: model.inputWeights.map(row => row.slice()),
+                    candidateRecurrentWeights: model.recurrentWeights.map(row => row.slice()),
+                    candidateBiases: model.hiddenBiases.slice(),
+
+                    outputWeights: model.outputWeights.map(row => row.slice()),
+                    outputBiases: model.outputBiases.slice()
+                };
+            } else {
+                this.validateSequenceModel(model);
+                baseModel = JSON.parse(JSON.stringify(model));
+            }
+
+            const oldVocabularySize = baseModel.vocabularySize;
             const newVocabularySize = vocabulary.tokens.length;
-            const H = model.hiddenSize;
-            const E = model.embeddingDimensions;
+            const H = baseModel.hiddenSize;
+            const E = baseModel.embeddingDimensions;
 
             if (newVocabularySize < oldVocabularySize) {
                 throw new Error("The new vocabulary cannot be shorter than the existing model vocabulary.");
             }
 
             for (let i = 0; i < oldVocabularySize; i++) {
-                if (vocabulary.tokens[i] !== model.tokens[i]) {
+                if (vocabulary.tokens[i] !== baseModel.tokens[i]) {
                     throw new Error("Vocabulary order changed. Existing model token IDs must not be rearranged.");
                 }
             }
@@ -1472,42 +1621,49 @@
                 throw new Error("Embedding dimensions cannot change while updating an existing model.");
             }
 
-            if (newVocabularySize * H + H * H + H * E > 2000000) {
-                throw new Error("Updated sequence model is too large for this browser project.");
+            if (newVocabularySize * H + 3 * H * H + 3 * H * E > 2000000) {
+                throw new Error("Updated GRU model is too large for this browser project.");
             }
 
-            const synchronizedEmbeddings = embeddingTable.values.map(row => row.slice());
+            // Keep learned vectors for existing IDs; take only newly appended
+            // token vectors from the external embedding table.
+            const synchronizedEmbeddings = [];
+            for (let i = 0; i < newVocabularySize; i++) {
+                synchronizedEmbeddings.push(
+                    i < oldVocabularySize
+                        ? baseModel.embeddings[i].slice()
+                        : embeddingTable.values[i].slice()
+                );
+            }
             synchronizedEmbeddings[0] = new Array(E).fill(0);
 
-            const outputWeights = model.outputWeights.map(row => row.slice());
-            const outputBiases = model.outputBiases.slice();
-
+            const outputWeights = baseModel.outputWeights.map(row => row.slice());
+            const outputBiases = baseModel.outputBiases.slice();
             const addedTokens = newVocabularySize - oldVocabularySize;
 
             if (addedTokens > 0) {
+                // Skip the seeded draws for the six GRU matrices so appended
+                // output rows are stable and repeatable across vocabulary batches.
                 const random = this.seededRandom(seed);
-                const valuesToSkip = H * E + H * H + oldVocabularySize * H;
-
-                for (let i = 0; i < valuesToSkip; i++) {
-                    random();
-                }
+                const valuesToSkip = 3 * H * E + 3 * H * H + oldVocabularySize * H;
+                for (let i = 0; i < valuesToSkip; i++) random();
 
                 const outputLimit = Math.sqrt(1 / H);
-
                 for (let token = 0; token < addedTokens; token++) {
                     const row = new Array(H);
-
                     for (let h = 0; h < H; h++) {
                         row[h] = (random() * 2 - 1) * outputLimit;
                     }
-
                     outputWeights.push(row);
                     outputBiases.push(0);
                 }
             }
 
             const updatedModel = {
-                ...model,
+                ...baseModel,
+                type: "myai-gru-v1",
+                modelVersion: 2,
+                cellType: "GRU",
                 vocabularySize: newVocabularySize,
                 tokens: vocabulary.tokens.slice(),
                 embeddings: synchronizedEmbeddings,
@@ -1516,10 +1672,18 @@
             };
 
             this.validateSequenceModel(updatedModel);
+
+            if (wasLegacyRNN) {
+                console.log("GEF model upgraded: vanilla RNN → GRU.");
+                console.log("Existing embeddings, output weights, and output biases were retained.");
+                console.log("RNN candidate weights were reused; GRU gates were initialized to approximate the old RNN.");
+            }
+
             return updatedModel;
         }
 
-        // Softmax excludes PAD and BOS from generated predictions.
+        // Converts output scores into probabilities.
+        // PAD and BOS are blocked because they should not be generated as words.
         softmaxLanguage(logits) {
             if (!Array.isArray(logits) || logits.length < 4) {
                 throw new Error("The model needs at least four vocabulary tokens.");
@@ -1559,7 +1723,8 @@
             return probabilities;
         }
 
-        // Converts training examples into token-ID sequences.
+        // Converts a training dataset into token-ID sequences.
+        // Each item may be a raw ID array, {tokens:[...]}, or {text:"..."}.
         prepareSequenceDataset(dataset, vocabulary, model) {
             this.validateVocabulary(vocabulary);
 
@@ -1612,6 +1777,9 @@
                         throw new Error("Dataset example " + sampleIndex + " contains an invalid token ID at position " + i + ".");
                     }
 
+                    // PAD and BOS are masked by the language-model softmax, so they
+                    // cannot be used as targets. Normal encoded text starts with BOS
+                    // and ends with EOS, which is supported.
                     if (i > 0 && (id === 0 || id === 2)) {
                         throw new Error("PAD and BOS cannot be target tokens. Do not pad training sequences; encode each text separately.");
                     }
@@ -1623,56 +1791,36 @@
             return sequences;
         }
 
-        // Evaluates a sequence without changing any model parameters.
+        // Calculates cross-entropy for one sequence without changing the model.
         evaluateSequenceExample(tokenIDs, model) {
             const H = model.hiddenSize;
-            const E = model.embeddingDimensions;
             let hidden = new Array(H).fill(0);
             let totalLoss = 0;
             const count = tokenIDs.length - 1;
 
             for (let t = 0; t < count; t++) {
-                const inputID = tokenIDs[t];
-                const targetID = tokenIDs[t + 1];
-                const embedding = model.embeddings[inputID];
-                const nextHidden = new Array(H);
-
-                for (let h = 0; h < H; h++) {
-                    let value = model.hiddenBiases[h];
-
-                    for (let e = 0; e < E; e++) {
-                        value += model.inputWeights[h][e] * embedding[e];
-                    }
-
-                    for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * hidden[j];
-                    }
-
-                    nextHidden[h] = Math.tanh(value);
-                }
-
-                hidden = nextHidden;
+                const embedding = model.embeddings[tokenIDs[t]];
+                const step = this.gruForwardStep(embedding, hidden, model);
+                hidden = step.hidden;
 
                 const logits = new Array(model.vocabularySize);
-
                 for (let token = 0; token < model.vocabularySize; token++) {
                     let score = model.outputBiases[token];
-
                     for (let h = 0; h < H; h++) {
                         score += model.outputWeights[token][h] * hidden[h];
                     }
-
                     logits[token] = score;
                 }
 
                 const probabilities = this.softmaxLanguage(logits);
+                const targetID = tokenIDs[t + 1];
                 totalLoss -= Math.log(Math.max(probabilities[targetID], 1e-12));
             }
 
             return totalLoss / count;
         }
 
-        // Trains one sequence using truncated backpropagation through time.
+        // Trains one sequence with truncated backpropagation through time (BPTT).
         trainSequenceExample(model, tokenIDs, learningRate, bpttLength) {
             const V = model.vocabularySize;
             const E = model.embeddingDimensions;
@@ -1680,199 +1828,222 @@
             const timeSteps = tokenIDs.length - 1;
             const zeroHidden = new Array(H).fill(0);
             const hiddenStates = new Array(timeSteps);
+            const stepCaches = new Array(timeSteps);
             let hidden = zeroHidden.slice();
 
-            // Forward pass: save each hidden state for backpropagation.
+            // Forward pass: cache the gates required by the GRU derivatives.
             for (let t = 0; t < timeSteps; t++) {
                 const embedding = model.embeddings[tokenIDs[t]];
-                const nextHidden = new Array(H);
-
-                for (let h = 0; h < H; h++) {
-                    let value = model.hiddenBiases[h];
-
-                    for (let e = 0; e < E; e++) {
-                        value += model.inputWeights[h][e] * embedding[e];
-                    }
-
-                    for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * hidden[j];
-                    }
-
-                    nextHidden[h] = Math.tanh(value);
-                }
-
-                hidden = nextHidden;
+                const cache = this.gruForwardStep(embedding, hidden, model);
+                hidden = cache.hidden;
                 hiddenStates[t] = hidden.slice();
+                stepCaches[t] = cache;
             }
 
-            const inputGradients = Array.from(
-                {length: H},
-                () => new Array(E).fill(0)
-            );
+            const updateInputGradients = Array.from({length: H}, () => new Array(E).fill(0));
+            const updateRecurrentGradients = Array.from({length: H}, () => new Array(H).fill(0));
+            const updateBiasGradients = new Array(H).fill(0);
 
-            const recurrentGradients = Array.from(
-                {length: H},
-                () => new Array(H).fill(0)
-            );
+            const resetInputGradients = Array.from({length: H}, () => new Array(E).fill(0));
+            const resetRecurrentGradients = Array.from({length: H}, () => new Array(H).fill(0));
+            const resetBiasGradients = new Array(H).fill(0);
 
-            const hiddenBiasGradients = new Array(H).fill(0);
+            const candidateInputGradients = Array.from({length: H}, () => new Array(E).fill(0));
+            const candidateRecurrentGradients = Array.from({length: H}, () => new Array(H).fill(0));
+            const candidateBiasGradients = new Array(H).fill(0);
 
-            const outputGradients = Array.from(
-                {length: V},
-                () => new Array(H).fill(0)
-            );
-
+            const outputGradients = Array.from({length: V}, () => new Array(H).fill(0));
             const outputBiasGradients = new Array(V).fill(0);
             const embeddingGradients = new Map();
             let totalLoss = 0;
 
-            // Backward pass in windows.
+            // Each BPTT window is differentiated independently. The hidden state
+            // itself is passed forward, but gradients stop at each window boundary.
             for (let windowEnd = timeSteps; windowEnd > 0;) {
                 const windowStart = Math.max(0, windowEnd - bpttLength);
-                let nextHiddenDelta = new Array(H).fill(0);
+                let futureHiddenGradient = new Array(H).fill(0);
 
                 for (let t = windowEnd - 1; t >= windowStart; t--) {
+                    const cache = stepCaches[t];
                     const hiddenState = hiddenStates[t];
-                    const previousHidden = t === 0
-                        ? zeroHidden
-                        : hiddenStates[t - 1];
-
+                    const previousHidden = t === 0 ? zeroHidden : hiddenStates[t - 1];
+                    const embedding = model.embeddings[tokenIDs[t]];
                     const targetID = tokenIDs[t + 1];
                     const logits = new Array(V);
 
                     for (let token = 0; token < V; token++) {
                         let score = model.outputBiases[token];
-
                         for (let h = 0; h < H; h++) {
                             score += model.outputWeights[token][h] * hiddenState[h];
                         }
-
                         logits[token] = score;
                     }
 
                     const probabilities = this.softmaxLanguage(logits);
                     totalLoss -= Math.log(Math.max(probabilities[targetID], 1e-12));
 
-                    const hiddenGradient = new Array(H).fill(0);
+                    // Derivative from this time step's output softmax.
+                    const hiddenGradient = futureHiddenGradient.slice();
 
-                    // Output-layer gradients.
                     for (let token = 0; token < V; token++) {
                         const outputDelta = probabilities[token] -
                             (token === targetID ? 1 : 0);
-
                         outputBiasGradients[token] += outputDelta;
 
                         for (let h = 0; h < H; h++) {
-                            outputGradients[token][h] +=
-                                outputDelta * hiddenState[h];
-
-                            hiddenGradient[h] +=
-                                model.outputWeights[token][h] * outputDelta;
+                            outputGradients[token][h] += outputDelta * hiddenState[h];
+                            hiddenGradient[h] += model.outputWeights[token][h] * outputDelta;
                         }
                     }
 
-                    // Recurrent gradients flowing backward in time.
+                    // h = z * h_previous + (1-z) * candidate
+                    const updatePreDelta = new Array(H);
+                    const resetPreDelta = new Array(H);
+                    const candidatePreDelta = new Array(H);
+                    const previousHiddenGradient = new Array(H).fill(0);
+                    const candidateResetGradient = new Array(H).fill(0);
+
                     for (let h = 0; h < H; h++) {
-                        for (let j = 0; j < H; j++) {
-                            hiddenGradient[h] +=
-                                model.recurrentWeights[j][h] * nextHiddenDelta[j];
-                        }
+                        const z = cache.update[h];
+                        const r = cache.reset[h];
+                        const n = cache.candidate[h];
+                        const dh = hiddenGradient[h];
+
+                        const dUpdate = dh * (previousHidden[h] - n);
+                        updatePreDelta[h] = dUpdate * z * (1 - z);
+
+                        const dCandidate = dh * (1 - z);
+                        candidatePreDelta[h] = dCandidate * (1 - n * n);
                     }
 
-                    const hiddenDelta = new Array(H);
+                    // Backpropagate through the candidate's recurrent matrix:
+                    // candidate uses reset_gate * previous_hidden.
+                    for (let j = 0; j < H; j++) {
+                        let gradient = 0;
+                        for (let h = 0; h < H; h++) {
+                            gradient += model.candidateRecurrentWeights[h][j] *
+                                candidatePreDelta[h];
+                        }
+                        candidateResetGradient[j] = gradient;
+                    }
 
+                    // First compute every reset-gate derivative. This must be a
+                    // separate pass because each recurrent sum below uses all H
+                    // resetPreDelta entries.
+                    for (let j = 0; j < H; j++) {
+                        const r = cache.reset[j];
+                        const dReset = candidateResetGradient[j] * previousHidden[j];
+                        resetPreDelta[j] = dReset * r * (1 - r);
+                    }
+
+                    // Now accumulate all recurrent contributions to h_previous.
+                    for (let j = 0; j < H; j++) {
+                        const r = cache.reset[j];
+                        previousHiddenGradient[j] += hiddenGradient[j] * cache.update[j];
+
+                        for (let h = 0; h < H; h++) {
+                            previousHiddenGradient[j] +=
+                                model.updateRecurrentWeights[h][j] * updatePreDelta[h];
+                            previousHiddenGradient[j] +=
+                                model.resetRecurrentWeights[h][j] * resetPreDelta[h];
+                        }
+
+                        previousHiddenGradient[j] += candidateResetGradient[j] * r;
+                    }
+
+                    // Accumulate parameter gradients for all three gates.
                     for (let h = 0; h < H; h++) {
-                        const delta = hiddenGradient[h] *
-                            (1 - hiddenState[h] * hiddenState[h]);
-
-                        hiddenDelta[h] = delta;
-                        hiddenBiasGradients[h] += delta;
+                        updateBiasGradients[h] += updatePreDelta[h];
+                        resetBiasGradients[h] += resetPreDelta[h];
+                        candidateBiasGradients[h] += candidatePreDelta[h];
 
                         for (let e = 0; e < E; e++) {
-                            inputGradients[h][e] +=
-                                delta * model.embeddings[tokenIDs[t]][e];
+                            updateInputGradients[h][e] += updatePreDelta[h] * embedding[e];
+                            resetInputGradients[h][e] += resetPreDelta[h] * embedding[e];
+                            candidateInputGradients[h][e] += candidatePreDelta[h] * embedding[e];
                         }
 
                         for (let j = 0; j < H; j++) {
-                            recurrentGradients[h][j] +=
-                                delta * previousHidden[j];
+                            updateRecurrentGradients[h][j] +=
+                                updatePreDelta[h] * previousHidden[j];
+                            resetRecurrentGradients[h][j] +=
+                                resetPreDelta[h] * previousHidden[j];
+                            candidateRecurrentGradients[h][j] +=
+                                candidatePreDelta[h] * cache.resetHidden[j];
                         }
                     }
 
-                    // Gradients for the token's embedding.
+                    // The embedding receives gradients from update, reset, and candidate gates.
                     const inputTokenID = tokenIDs[t];
-
                     if (inputTokenID !== 0) {
                         if (!embeddingGradients.has(inputTokenID)) {
-                            embeddingGradients.set(
-                                inputTokenID,
-                                new Array(E).fill(0)
-                            );
+                            embeddingGradients.set(inputTokenID, new Array(E).fill(0));
                         }
 
                         const rowGradient = embeddingGradients.get(inputTokenID);
 
                         for (let e = 0; e < E; e++) {
                             let gradient = 0;
-
                             for (let h = 0; h < H; h++) {
-                                gradient +=
-                                    model.inputWeights[h][e] * hiddenDelta[h];
+                                gradient += model.updateInputWeights[h][e] * updatePreDelta[h];
+                                gradient += model.resetInputWeights[h][e] * resetPreDelta[h];
+                                gradient += model.candidateInputWeights[h][e] * candidatePreDelta[h];
                             }
-
                             rowGradient[e] += gradient;
                         }
                     }
 
-                    nextHiddenDelta = hiddenDelta;
+                    futureHiddenGradient = previousHiddenGradient;
                 }
 
                 windowEnd = windowStart;
             }
 
-            // Average gradients and clip large updates.
+            // Average gradients and clip them before applying updates.
             const scale = 1 / timeSteps;
-            const clip = value =>
-                Math.max(-5, Math.min(5, value * scale));
+            const clip = value => Math.max(-5, Math.min(5, value * scale));
 
-            // Update hidden-layer parameters.
-            for (let h = 0; h < H; h++) {
-                model.hiddenBiases[h] -=
-                    learningRate * clip(hiddenBiasGradients[h]);
-
-                for (let e = 0; e < E; e++) {
-                    model.inputWeights[h][e] -=
-                        learningRate * clip(inputGradients[h][e]);
+            const updateGateParameters = (inputWeights, recurrentWeights, biases,
+                inputGradients, recurrentGradients, biasGradients) => {
+                for (let h = 0; h < H; h++) {
+                    biases[h] -= learningRate * clip(biasGradients[h]);
+                    for (let e = 0; e < E; e++) {
+                        inputWeights[h][e] -= learningRate * clip(inputGradients[h][e]);
+                    }
+                    for (let j = 0; j < H; j++) {
+                        recurrentWeights[h][j] -= learningRate * clip(recurrentGradients[h][j]);
+                    }
                 }
+            };
 
-                for (let j = 0; j < H; j++) {
-                    model.recurrentWeights[h][j] -=
-                        learningRate * clip(recurrentGradients[h][j]);
-                }
-            }
+            updateGateParameters(
+                model.updateInputWeights, model.updateRecurrentWeights, model.updateBiases,
+                updateInputGradients, updateRecurrentGradients, updateBiasGradients
+            );
+            updateGateParameters(
+                model.resetInputWeights, model.resetRecurrentWeights, model.resetBiases,
+                resetInputGradients, resetRecurrentGradients, resetBiasGradients
+            );
+            updateGateParameters(
+                model.candidateInputWeights, model.candidateRecurrentWeights, model.candidateBiases,
+                candidateInputGradients, candidateRecurrentGradients, candidateBiasGradients
+            );
 
-            // Update output-layer parameters.
             for (let token = 0; token < V; token++) {
-                model.outputBiases[token] -=
-                    learningRate * clip(outputBiasGradients[token]);
-
+                model.outputBiases[token] -= learningRate * clip(outputBiasGradients[token]);
                 for (let h = 0; h < H; h++) {
                     model.outputWeights[token][h] -=
                         learningRate * clip(outputGradients[token][h]);
                 }
             }
 
-            // Update token embeddings.
             for (const [tokenID, gradient] of embeddingGradients.entries()) {
                 for (let e = 0; e < E; e++) {
-                    model.embeddings[tokenID][e] -=
-                        learningRate * clip(gradient[e]);
+                    model.embeddings[tokenID][e] -= learningRate * clip(gradient[e]);
                 }
             }
 
-            // The PAD embedding must always remain zero.
             model.embeddings[0] = new Array(E).fill(0);
-
             this.validateSequenceModel(model);
 
             return {
@@ -1882,7 +2053,7 @@
             };
         }
 
-        // Trains the model and measures loss consistently after each epoch.
+        // Trains a complete dataset over multiple epochs.
         trainLanguageModel(model, vocabulary, dataset, epochs, learningRate, bpttLength) {
             this.validateSequenceModel(model);
 
@@ -1891,72 +2062,49 @@
             }
 
             if (typeof learningRate !== "number" ||
-                !Number.isFinite(learningRate) ||
-                learningRate <= 0 || learningRate > 1) {
+                !Number.isFinite(learningRate) || learningRate <= 0 || learningRate > 1) {
                 throw new Error("Learning rate must be greater than 0 and no more than 1.");
             }
 
-            if (!Number.isInteger(bpttLength) ||
-                bpttLength < 1 || bpttLength > 512) {
+            if (!Number.isInteger(bpttLength) || bpttLength < 1 || bpttLength > 512) {
                 throw new Error("BPTT length must be a whole number from 1 to 512.");
             }
 
-            const sequences = this.prepareSequenceDataset(
-                dataset,
-                vocabulary,
-                model
-            );
-
+            const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
             let totalTrainingTokens = 0;
+            for (const sequence of sequences) totalTrainingTokens += sequence.length - 1;
 
-            for (const sequence of sequences) {
-                totalTrainingTokens += sequence.length - 1;
+            const estimatedOperations = totalTrainingTokens * epochs *
+                (model.vocabularySize * model.hiddenSize +
+                    3 * model.hiddenSize * (model.embeddingDimensions + model.hiddenSize));
+
+            if (estimatedOperations > 500000000) {
+                throw new Error("This GRU training job is too large for one run. Use fewer epochs or examples, train in smaller batches, or lower the hidden size.");
             }
 
-            const estimatedOperations = totalTrainingTokens *
-                epochs * model.vocabularySize * model.hiddenSize;
-
-            if (estimatedOperations > 250000000) {
-                throw new Error("This training job is too large for one run. Use fewer epochs or fewer examples, train in smaller batches, or lower the model hidden size.");
-            }
-
-            // Work on a copy so the supplied model is not changed by this function.
             const trainedModel = JSON.parse(JSON.stringify(model));
-
-            if (!trainedModel.identity ||
-                typeof trainedModel.identity !== "object") {
+            if (!trainedModel.identity || typeof trainedModel.identity !== "object") {
                 trainedModel.identity = {name: "GEF"};
             } else if (typeof trainedModel.identity.name !== "string") {
                 trainedModel.identity.name = "GEF";
             }
 
-            // Initial loss is measured before any training.
-            const initialLosses = sequences.map(sequence =>
-                this.evaluateSequenceExample(sequence, trainedModel)
-            );
-
-            const initialLoss = initialLosses.reduce(
-                (sum, value) => sum + value,
+            const initialLoss = sequences.reduce(
+                (sum, sequence) => sum + this.evaluateSequenceExample(sequence, trainedModel),
                 0
-            ) / initialLosses.length;
-
-            console.log("========== GEF TRAINING START ==========");
-            console.log("Model:", trainedModel.identity.name);
-            console.log("Vocabulary size:", trainedModel.vocabularySize);
-            console.log("Embedding dimensions:", trainedModel.embeddingDimensions);
-            console.log("Hidden size:", trainedModel.hiddenSize);
-            console.log("Training examples:", sequences.length);
-            console.log("Training tokens:", totalTrainingTokens);
-            console.log("Epochs:", epochs);
-            console.log("Learning rate:", learningRate);
-            console.log("BPTT length:", bpttLength);
-            console.log("Initial evaluated loss:", initialLoss);
+            ) / sequences.length;
 
             const lossHistory = [];
             const updateLossHistory = [];
             let tokensTrained = 0;
 
-            // Log at most about 20 progress points, even for large epoch counts.
+            console.log("========== GEF GRU TRAINING START ==========");
+            console.log("Model:", trainedModel.identity.name);
+            console.log("GRU hidden size:", trainedModel.hiddenSize);
+            console.log("Vocabulary size:", trainedModel.vocabularySize);
+            console.log("Training examples:", sequences.length);
+            console.log("Initial evaluated loss:", initialLoss);
+
             const logInterval = Math.max(1, Math.floor(epochs / 20));
 
             for (let epoch = 0; epoch < epochs; epoch++) {
@@ -1964,59 +2112,43 @@
 
                 for (const sequence of sequences) {
                     const result = this.trainSequenceExample(
-                        trainedModel,
-                        sequence,
-                        learningRate,
-                        bpttLength
+                        trainedModel, sequence, learningRate, bpttLength
                     );
-
                     updateLoss += result.loss;
                     tokensTrained += result.predictedTokens;
                 }
 
-                // This is the important correction:
-                // evaluate using the updated model, just like initialLoss.
-                let evaluatedLoss = 0;
-
-                for (const sequence of sequences) {
-                    evaluatedLoss += this.evaluateSequenceExample(
-                        sequence,
-                        trainedModel
-                    );
-                }
-
-                evaluatedLoss /= sequences.length;
                 updateLoss /= sequences.length;
 
-                if (!Number.isFinite(evaluatedLoss) ||
-                    !Number.isFinite(updateLoss)) {
+                // Evaluate the updated model so initial/final loss are comparable.
+                const evaluatedLoss = sequences.reduce(
+                    (sum, sequence) => sum + this.evaluateSequenceExample(sequence, trainedModel),
+                    0
+                ) / sequences.length;
+
+                if (!Number.isFinite(evaluatedLoss) || !Number.isFinite(updateLoss)) {
                     throw new Error("Training produced an invalid loss.");
                 }
 
                 lossHistory.push(evaluatedLoss);
                 updateLossHistory.push(updateLoss);
 
-                if ((epoch + 1) % logInterval === 0 || epoch === 0 ||
-                    epoch === epochs - 1) {
+                if ((epoch + 1) % logInterval === 0 || epoch === 0 || epoch === epochs - 1) {
                     console.log(
-                        "GEF epoch " + (epoch + 1) + "/" + epochs,
-                        "| evaluated loss:",
-                        evaluatedLoss,
-                        "| update loss:",
-                        updateLoss
+                        "GEF GRU epoch " + (epoch + 1) + "/" + epochs,
+                        "| evaluated loss:", evaluatedLoss,
+                        "| update loss:", updateLoss
                     );
                 }
             }
 
             this.validateSequenceModel(trainedModel);
-
             const finalLoss = lossHistory[lossHistory.length - 1];
 
-            console.log("========== GEF TRAINING COMPLETE ==========");
+            console.log("========== GEF GRU TRAINING COMPLETE ==========");
             console.log("Initial evaluated loss:", initialLoss);
             console.log("Final evaluated loss:", finalLoss);
             console.log("Loss change:", finalLoss - initialLoss);
-            console.log("Tokens trained:", tokensTrained);
 
             return {
                 trainedModel,
@@ -2033,10 +2165,7 @@
             };
         }
 
-        // ==================================================
-        // MODEL IDENTITY
-        // ==================================================
-
+        // Sets or changes the model's stored identity without changing its weights.
         setLanguageModelName(model, name) {
             this.validateSequenceModel(model);
 
@@ -2049,19 +2178,15 @@
             return updated;
         }
 
+        // Reads the name stored inside the model.
         getLanguageModelName(model) {
             this.validateSequenceModel(model);
-
-            return model.identity &&
-                typeof model.identity.name === "string"
+            return model.identity && typeof model.identity.name === "string"
                 ? model.identity.name
                 : "Unnamed model";
         }
 
-        // ==================================================
-        // SEQUENCE FORWARD PASS AND PREDICTION
-        // ==================================================
-
+        // Processes input tokens in order through the GRU gates.
         runSequenceForward(tokenIDs, model) {
             this.validateSequenceModel(model);
 
@@ -2079,7 +2204,6 @@
 
             const H = model.hiddenSize;
             let hidden = new Array(H).fill(0);
-
             const hiddenStates = [];
             const probabilities = [];
             const predictedTokenIDs = [];
@@ -2087,44 +2211,25 @@
             for (let position = 0; position < tokenIDs.length; position++) {
                 const tokenID = tokenIDs[position];
 
-                if (!Number.isInteger(tokenID) ||
-                    tokenID < 0 || tokenID >= model.vocabularySize) {
-                    throw new Error(
-                        "Token ID at position " + position +
-                        " is outside the model vocabulary."
-                    );
+                if (!Number.isInteger(tokenID) || tokenID < 0 ||
+                    tokenID >= model.vocabularySize) {
+                    throw new Error("Token ID at position " + position + " is outside the model vocabulary.");
                 }
 
-                const embedding = model.embeddings[tokenID];
-                const previousHidden = hidden;
-                const nextHidden = new Array(H);
+                hidden = this.gruForwardStep(
+                    model.embeddings[tokenID],
+                    hidden,
+                    model
+                ).hidden;
 
-                for (let h = 0; h < H; h++) {
-                    let value = model.hiddenBiases[h];
-
-                    for (let e = 0; e < model.embeddingDimensions; e++) {
-                        value += model.inputWeights[h][e] * embedding[e];
-                    }
-
-                    for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * previousHidden[j];
-                    }
-
-                    nextHidden[h] = Math.tanh(value);
-                }
-
-                hidden = nextHidden;
                 hiddenStates.push(hidden.slice());
-
                 const logits = new Array(model.vocabularySize);
 
                 for (let token = 0; token < model.vocabularySize; token++) {
                     let score = model.outputBiases[token];
-
                     for (let h = 0; h < H; h++) {
                         score += model.outputWeights[token][h] * hidden[h];
                     }
-
                     logits[token] = score;
                 }
 
@@ -2133,24 +2238,19 @@
 
                 let bestID = 1;
                 let bestProbability = -1;
-
                 for (let token = 0; token < tokenProbabilities.length; token++) {
                     if (tokenProbabilities[token] > bestProbability) {
                         bestProbability = tokenProbabilities[token];
                         bestID = token;
                     }
                 }
-
                 predictedTokenIDs.push(bestID);
             }
 
-            return {
-                hiddenStates,
-                probabilities,
-                predictedTokenIDs
-            };
+            return {hiddenStates, probabilities, predictedTokenIDs};
         }
 
+        // Returns the next-token prediction after all supplied tokens.
         predictNext(tokenIDs, model) {
             const result = this.runSequenceForward(tokenIDs, model);
 
@@ -2168,10 +2268,8 @@
             };
         }
 
-        // ==================================================
-        // RESPONSE GENERATION AND DIAGNOSTICS
-        // ==================================================
-
+        
+        // Generates a reply one token at a time using the GRU recurrence.
         generateLanguageResponse(prompt, model, vocabulary, maxTokens) {
             this.validateSequenceModel(model);
             this.validateVocabulary(vocabulary);
@@ -2181,155 +2279,85 @@
             }
 
             if (vocabulary.tokens.length !== model.vocabularySize ||
-                vocabulary.tokens.some((token, index) =>
-                    token !== model.tokens[index])) {
+                vocabulary.tokens.some((token, index) => token !== model.tokens[index])) {
                 throw new Error("The supplied vocabulary does not match the model.");
             }
 
-            if (!Number.isInteger(maxTokens) ||
-                maxTokens < 1 || maxTokens > 512) {
+            if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) {
                 throw new Error("Maximum tokens must be from 1 to 512.");
             }
 
-            console.log("========== GEF GENERATION START ==========");
+            console.log("========== GEF GRU GENERATION START ==========");
             console.log("GEF original prompt:", prompt);
 
-            // Convert the prompt into token IDs.
             const promptIDs = this.encodeTextToIDs(prompt, vocabulary);
+            if (promptIDs[promptIDs.length - 1] === 3) promptIDs.pop();
 
-            // The prompt is unfinished, so remove its automatic EOS token.
-            if (promptIDs[promptIDs.length - 1] === 3) {
-                promptIDs.pop();
-            }
-
-            console.log(
-                "GEF prompt tokens:",
-                promptIDs.map((tokenID, index) => ({
-                    position: index,
-                    tokenID,
-                    token: vocabulary.tokens[tokenID]
-                }))
-            );
+            console.log("GEF prompt tokens:", promptIDs.map((tokenID, position) => ({
+                position,
+                tokenID,
+                token: vocabulary.tokens[tokenID]
+            })));
 
             const H = model.hiddenSize;
             let hidden = new Array(H).fill(0);
+            console.log("GEF initial GRU hidden state:", hidden.slice());
 
-            console.log("GEF initial hidden state:", hidden.slice());
-
-            // Process the prompt one token at a time.
-            for (let promptIndex = 0;
-                promptIndex < promptIDs.length;
-                promptIndex++) {
-
+            // Process the entire prompt before predicting the first response token.
+            for (let promptIndex = 0; promptIndex < promptIDs.length; promptIndex++) {
                 const tokenID = promptIDs[promptIndex];
-                const token = vocabulary.tokens[tokenID];
-
-                // This records the state immediately before the final
-                // two prompt tokens. If the prompt ends in "gef:",
-                // this is the state immediately before processing "gef".
-                if (promptIndex === promptIDs.length - 2) {
-                    console.log(
-                        "GEF hidden state BEFORE final two prompt tokens:",
-                        hidden.slice()
-                    );
-                }
-
                 const previousHidden = hidden.slice();
-                const embedding = model.embeddings[tokenID];
-                const nextHidden = new Array(H);
+                const cache = this.gruForwardStep(
+                    model.embeddings[tokenID], hidden, model
+                );
+                hidden = cache.hidden;
 
-                for (let h = 0; h < H; h++) {
-                    let value = model.hiddenBiases[h];
-
-                    for (let e = 0; e < model.embeddingDimensions; e++) {
-                        value += model.inputWeights[h][e] * embedding[e];
-                    }
-
-                    for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * hidden[j];
-                    }
-
-                    nextHidden[h] = Math.tanh(value);
-                }
-
-                hidden = nextHidden;
-
-                // Measure how much this token changed the hidden state.
                 let stateChange = 0;
-
                 for (let h = 0; h < H; h++) {
                     stateChange += Math.abs(hidden[h] - previousHidden[h]);
                 }
 
-                console.log(
-                    "GEF prompt processing:",
-                    {
-                        position: promptIndex,
-                        tokenID,
-                        token,
-                        hiddenState: hidden.slice(),
-                        totalStateChange: stateChange
-                    }
-                );
-
-                if (promptIndex >= promptIDs.length - 2) {
-                    console.log(
-                        "GEF assistant-prefix processing:",
-                        token,
-                        hidden.slice()
-                    );
-                }
+                console.log("GEF GRU prompt processing:", {
+                    position: promptIndex,
+                    tokenID,
+                    token: vocabulary.tokens[tokenID],
+                    updateGate: cache.update.map(value => Number(value.toFixed(4))),
+                    resetGate: cache.reset.map(value => Number(value.toFixed(4))),
+                    hiddenState: hidden.slice(),
+                    totalStateChange: stateChange
+                });
             }
 
-            const saturatedCount = hidden.filter(
-                value => Math.abs(value) > 0.95
-            ).length;
-
             console.log("GEF final prompt hidden state:", hidden.slice());
-            console.log("GEF saturated neurons:", saturatedCount, "/", hidden.length);
-            console.log("GEF is beginning token generation.");
+            console.log("GEF saturated neurons:",
+                hidden.filter(value => Math.abs(value) > 0.95).length, "/", H);
 
             const generatedTokenIDs = [];
             const repetitionCounts = new Map();
-
             let stoppedByEOS = false;
             let stoppedByRepetitionGuard = false;
 
             for (let step = 0; step < maxTokens; step++) {
                 const logits = new Array(model.vocabularySize);
 
-                // Calculate output scores from the current hidden state.
-                for (let tokenID = 0;
-                    tokenID < model.vocabularySize;
-                    tokenID++) {
-
+                for (let tokenID = 0; tokenID < model.vocabularySize; tokenID++) {
                     let score = model.outputBiases[tokenID];
-
                     for (let h = 0; h < H; h++) {
                         score += model.outputWeights[tokenID][h] * hidden[h];
                     }
-
                     logits[tokenID] = score;
                 }
 
-                // Penalize tokens that have already appeared.
                 for (const [tokenID, count] of repetitionCounts.entries()) {
-                    if (tokenID !== 3) {
-                        logits[tokenID] -= 2.5 + (count - 1) * 1.5;
-                    }
+                    if (tokenID !== 3) logits[tokenID] -= 2.5 + (count - 1) * 1.5;
                 }
 
                 const generatedLength = generatedTokenIDs.length;
-
                 const previousToken = generatedLength > 0
-                    ? generatedTokenIDs[generatedLength - 1]
-                    : -1;
-
+                    ? generatedTokenIDs[generatedLength - 1] : -1;
                 const precedingToken = generatedLength > 1
-                    ? generatedTokenIDs[generatedLength - 2]
-                    : -1;
+                    ? generatedTokenIDs[generatedLength - 2] : -1;
 
-                // Prevent immediate repeated tokens and repeated trigrams.
                 for (let tokenID = 0; tokenID < logits.length; tokenID++) {
                     if (tokenID === 0 || tokenID === 2) continue;
 
@@ -2340,27 +2368,19 @@
 
                     if (generatedLength >= 2) {
                         let repeatsTrigram = false;
-
                         for (let i = 0; i <= generatedLength - 3; i++) {
-                            if (
-                                generatedTokenIDs[i] === precedingToken &&
+                            if (generatedTokenIDs[i] === precedingToken &&
                                 generatedTokenIDs[i + 1] === previousToken &&
-                                generatedTokenIDs[i + 2] === tokenID
-                            ) {
+                                generatedTokenIDs[i + 2] === tokenID) {
                                 repeatsTrigram = true;
                                 break;
                             }
                         }
-
-                        if (repeatsTrigram) {
-                            logits[tokenID] -= 1000000;
-                        }
+                        if (repeatsTrigram) logits[tokenID] -= 1000000;
                     }
                 }
 
                 const probabilities = this.softmaxLanguage(logits);
-
-                // DEBUG: Show the five most likely next tokens.
                 const rankedTokens = probabilities
                     .map((probability, tokenID) => ({
                         token: vocabulary.tokens[tokenID],
@@ -2370,17 +2390,13 @@
                     .sort((a, b) => b.probability - a.probability)
                     .slice(0, 5);
 
-                console.log("GEF predictions at step " + step + ":", rankedTokens);
+                console.log("GEF GRU predictions at step " + step + ":", rankedTokens);
 
                 let bestTokenID = -1;
                 let bestProbability = -1;
 
-                for (let tokenID = 0;
-                    tokenID < probabilities.length;
-                    tokenID++) {
-
+                for (let tokenID = 0; tokenID < probabilities.length; tokenID++) {
                     if (tokenID === 0 || tokenID === 2) continue;
-
                     if (Number.isFinite(probabilities[tokenID]) &&
                         probabilities[tokenID] > bestProbability) {
                         bestProbability = probabilities[tokenID];
@@ -2392,16 +2408,9 @@
                     throw new Error("Could not select a valid next token.");
                 }
 
-                console.log(
-                    "GEF selected token:",
-                    vocabulary.tokens[bestTokenID],
-                    "ID:",
-                    bestTokenID,
-                    "probability:",
-                    bestProbability
-                );
+                console.log("GEF selected token:", vocabulary.tokens[bestTokenID],
+                    "ID:", bestTokenID, "probability:", bestProbability);
 
-                // EOS ends the response.
                 if (bestTokenID === 3) {
                     stoppedByEOS = true;
                     console.log("GEF stopped because it generated EOS.");
@@ -2409,16 +2418,11 @@
                 }
 
                 generatedTokenIDs.push(bestTokenID);
+                repetitionCounts.set(bestTokenID,
+                    (repetitionCounts.get(bestTokenID) || 0) + 1);
 
-                repetitionCounts.set(
-                    bestTokenID,
-                    (repetitionCounts.get(bestTokenID) || 0) + 1
-                );
-
-                // Emergency protection against six identical consecutive tokens.
                 if (generatedTokenIDs.length >= 6) {
                     const tail = generatedTokenIDs.slice(-6);
-
                     if (tail.every(id => id === tail[0])) {
                         generatedTokenIDs.splice(-6);
                         stoppedByRepetitionGuard = true;
@@ -2427,40 +2431,21 @@
                     }
                 }
 
-                // Feed the generated token back into the recurrent network.
-                const embedding = model.embeddings[bestTokenID];
-                const nextHidden = new Array(H);
-
-                for (let h = 0; h < H; h++) {
-                    let value = model.hiddenBiases[h];
-
-                    for (let e = 0; e < model.embeddingDimensions; e++) {
-                        value += model.inputWeights[h][e] * embedding[e];
-                    }
-
-                    for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * hidden[j];
-                    }
-
-                    nextHidden[h] = Math.tanh(value);
-                }
-
-                hidden = nextHidden;
+                // Feed the generated token through the GRU, not the old RNN path.
+                hidden = this.gruForwardStep(
+                    model.embeddings[bestTokenID], hidden, model
+                ).hidden;
             }
 
-            const responseText = this.decodeIDsToText(
-                generatedTokenIDs,
-                vocabulary
-            );
-
-            console.log("========== GEF GENERATION COMPLETE ==========");
-            console.log("GEF response:", responseText);
+            const text = this.decodeIDsToText(generatedTokenIDs, vocabulary);
+            console.log("========== GEF GRU GENERATION COMPLETE ==========");
+            console.log("GEF response:", text);
             console.log("GEF generated token IDs:", generatedTokenIDs);
             console.log("GEF stopped by EOS:", stoppedByEOS);
             console.log("GEF stopped by repetition guard:", stoppedByRepetitionGuard);
 
             return {
-                text: responseText,
+                text,
                 tokenIDs: generatedTokenIDs,
                 generatedTokenCount: generatedTokenIDs.length,
                 stoppedByEOS,
@@ -2468,10 +2453,8 @@
             };
         }
 
-        // ==================================================
-        // MODEL EMBEDDINGS AND INFORMATION
-        // ==================================================
 
+        // Extracts the model's current embeddings into the 0.6B table format.
         extractModelEmbeddings(model) {
             this.validateSequenceModel(model);
 
@@ -2483,20 +2466,24 @@
             };
         }
 
+        // Returns model dimensions so we can inspect the architecture.
         getSequenceModelInfo(model) {
             this.validateSequenceModel(model);
 
             return {
                 type: model.type,
-                name: model.identity &&
-                    typeof model.identity.name === "string"
-                    ? model.identity.name
-                    : "Unnamed model",
+                modelVersion: model.modelVersion,
+                cellType: "GRU",
+                name: model.identity && typeof model.identity.name === "string" ? model.identity.name : "Unnamed model",
                 vocabularySize: model.vocabularySize,
                 embeddingDimensions: model.embeddingDimensions,
                 hiddenSize: model.hiddenSize,
-                inputWeightShape: [model.hiddenSize, model.embeddingDimensions],
-                recurrentWeightShape: [model.hiddenSize, model.hiddenSize],
+                updateInputWeightShape: [model.hiddenSize, model.embeddingDimensions],
+                updateRecurrentWeightShape: [model.hiddenSize, model.hiddenSize],
+                resetInputWeightShape: [model.hiddenSize, model.embeddingDimensions],
+                resetRecurrentWeightShape: [model.hiddenSize, model.hiddenSize],
+                candidateInputWeightShape: [model.hiddenSize, model.embeddingDimensions],
+                candidateRecurrentWeightShape: [model.hiddenSize, model.hiddenSize],
                 outputWeightShape: [model.vocabularySize, model.hiddenSize]
             };
         }
@@ -2742,7 +2729,7 @@
             ));
         }
 
-        // Returns plain text so TurboWarp can display it directly.
+        // Returns plain text so TurboWarp can display it directly in a say block.
         generateResponse(args) {
             try {
                 const result = this.generateLanguageResponse(
@@ -2754,9 +2741,7 @@
 
                 return result.text;
             } catch (error) {
-                console.error("GEF generation error:", error);
-                return "[GEF error] " +
-                    (error.message || "An unknown error occurred.");
+                return "[GEF error] " + (error.message || "An unknown error occurred.");
             }
         }
 
@@ -2784,6 +2769,7 @@
                 }
 
                 this.validateSequenceModel(result.trainedModel);
+
                 return result.trainedModel;
             });
         }
