@@ -523,8 +523,10 @@
         // Yields only when ~20 ms of work has built up since the last yield.
         async maybeYield(clock) {
             if (now() - clock.last >= 20) {
+                const waitStart = now();
                 await this.yieldToBrowser();
                 clock.last = now();
+                clock.yielded += clock.last - waitStart;
             }
         }
 
@@ -2221,8 +2223,10 @@
         async runGenerator(generator, clock) {
             let step = generator.next();
             while (!step.done) {
+                const waitStart = now();
                 await this.yieldToBrowser();
                 clock.last = now();
+                clock.yielded += clock.last - waitStart;
                 step = generator.next();
             }
             return step.value;
@@ -2533,6 +2537,7 @@
                 throw new Error("BPTT length must be a whole number from 1 to 512.");
             }
 
+            const sessionStart = now();
             const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
             let totalTrainingTokens = 0;
             let maxSteps = 1;
@@ -2551,7 +2556,29 @@
             // Work on a private flat copy; the input model is never modified.
             const flat = this.cloneFlat(this.getFlat(model));
             const state = this.createTrainingState(flat, maxSteps);
-            const clock = {last: now()};
+            const clock = {last: now(), yielded: 0};
+
+            // Phase timers. wall = real elapsed time, yieldWait = time spent
+            // handing the browser a turn, compute = wall - yieldWait.
+            const newTimer = () => ({wallMs: 0, yieldWaitMs: 0, computeMs: 0});
+            const timings = {
+                setup: newTimer(),
+                initialEvaluation: newTimer(),
+                training: newTimer(),
+                periodicEvaluations: newTimer(),
+                finalEvaluation: newTimer(),
+                modelBuild: newTimer()
+            };
+            const phaseStart = () => ({t: now(), y: clock.yielded});
+            const phaseEnd = (timer, mark) => {
+                const wall = now() - mark.t;
+                const wait = clock.yielded - mark.y;
+                timer.wallMs += wall;
+                timer.yieldWaitMs += wait;
+                timer.computeMs += wall - wait;
+                return {wallMs: wall, yieldWaitMs: wait, computeMs: wall - wait};
+            };
+            timings.setup.wallMs = timings.setup.computeMs = now() - sessionStart;
 
             const identity = (model.identity && typeof model.identity === "object")
                 ? JSON.parse(JSON.stringify(model.identity))
@@ -2570,7 +2597,9 @@
                 return total / sequences.length;
             };
 
+            const initialMark = phaseStart();
             const initialLoss = await evaluateAll();
+            phaseEnd(timings.initialEvaluation, initialMark);
 
             // Full-dataset evaluation is expensive with a large vocabulary.
             // Measure it every five epochs, plus the final epoch.
@@ -2592,6 +2621,7 @@
 
             for (let epoch = 0; epoch < epochs; epoch++) {
                 let updateLoss = 0;
+                const trainMark = phaseStart();
 
                 for (let sequenceIndex = 0; sequenceIndex < sequences.length; sequenceIndex++) {
                     const sequence = sequences[sequenceIndex];
@@ -2603,6 +2633,8 @@
 
                     await this.maybeYield(clock);
                 }
+
+                phaseEnd(timings.training, trainMark);
 
                 updateLoss /= sequences.length;
                 updateLossHistory.push(updateLoss);
@@ -2616,7 +2648,12 @@
                 let evaluatedLoss = null;
 
                 if (shouldEvaluate) {
+                    const evalMark = phaseStart();
                     evaluatedLoss = await evaluateAll();
+                    const evalTime = phaseEnd(timings.periodicEvaluations, evalMark);
+
+                    // The last evaluation is the "final evaluation".
+                    if (epoch === epochs - 1) timings.finalEvaluation = evalTime;
 
                     if (!Number.isFinite(evaluatedLoss)) {
                         throw new Error("Training produced an invalid evaluated loss.");
@@ -2637,12 +2674,16 @@
             }
 
             // Build the result model: same fields as the input, new parameters.
+            const buildMark = phaseStart();
             const trainedModel = {...model};
             trainedModel.identity = identity;
             trainedModel.tokens = model.tokens.slice();
             this.writeFlatToModel(flat, trainedModel);
 
             this.validateSequenceModel(trainedModel);
+            phaseEnd(timings.modelBuild, buildMark);
+            timings.totalMs = now() - sessionStart;
+            timings.yieldWaitTotalMs = clock.yielded;
             const finalLoss = lossHistory[lossHistory.length - 1];
 
             console.log("========== GEF GRU TRAINING COMPLETE ==========");
@@ -2650,6 +2691,18 @@
             console.log("Tokens trained:", tokensTrained);
             console.log("Final evaluated loss:", finalLoss);
             console.log("Loss change:", finalLoss - initialLoss);
+
+            const fmt = timer => timer.wallMs.toFixed(0) + " ms (compute " +
+                timer.computeMs.toFixed(0) + " ms, browser wait " +
+                timer.yieldWaitMs.toFixed(0) + " ms)";
+            console.log("---------- GEF TRAINING TIMERS ----------");
+            console.log("Setup (dataset, flatten, buffers):", fmt(timings.setup));
+            console.log("Initial evaluation:", fmt(timings.initialEvaluation));
+            console.log("Actual training:", fmt(timings.training));
+            console.log("Periodic evaluations (every " + evaluationInterval + " epochs + last):", fmt(timings.periodicEvaluations));
+            console.log("Final evaluation:", fmt(timings.finalEvaluation));
+            console.log("Model build (unflatten + validate):", fmt(timings.modelBuild));
+            console.log("Total inside trainLanguageModel:", timings.totalMs.toFixed(0) + " ms");
 
             return {
                 trainedModel,
@@ -2664,7 +2717,8 @@
                 evaluationInterval,
                 lossHistory,
                 lossEpochs,
-                updateLossHistory
+                updateLossHistory,
+                timings
             };
         }
 
@@ -3232,15 +3286,34 @@
             ));
         }
 
-        trainSequenceModel(args) {
-            return this.reportAsync(() => this.trainLanguageModel(
-                this.parseJSON(args.MODEL, "Sequence model"),
-                this.parseJSON(args.VOCAB, "Vocabulary"),
-                this.parseJSON(args.DATASET, "Training dataset"),
-                Number(args.EPOCHS),
-                Number(args.RATE),
-                Number(args.WINDOW)
-            ));
+        async trainSequenceModel(args) {
+            try {
+                const parseStart = now();
+                const model = this.parseJSON(args.MODEL, "Sequence model");
+                const vocabulary = this.parseJSON(args.VOCAB, "Vocabulary");
+                const dataset = this.parseJSON(args.DATASET, "Training dataset");
+                const parseMs = now() - parseStart;
+
+                const result = await this.trainLanguageModel(
+                    model, vocabulary, dataset,
+                    Number(args.EPOCHS), Number(args.RATE), Number(args.WINDOW)
+                );
+                result.timings.inputParseMs = parseMs;
+
+                const stringifyStart = now();
+                const text = JSON.stringify(result);
+                const stringifyMs = now() - stringifyStart;
+
+                console.log("Input JSON parse (model/vocab/dataset):", parseMs.toFixed(0), "ms");
+                console.log("Model serialization (JSON.stringify of result):",
+                    stringifyMs.toFixed(0), "ms |", (text.length / 1048576).toFixed(2), "MB");
+
+                return text;
+            } catch (error) {
+                return JSON.stringify({
+                    error: error && error.message ? error.message : "An unknown error occurred."
+                });
+            }
         }
 
         setSequenceModelName(args) {
