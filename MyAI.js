@@ -2144,6 +2144,9 @@
                 }
 
                 hidden = nextHidden;
+
+                console.log("GEF prompt IDs:", promptIDs);
+                console.log("GEF final prompt hidden state:", hidden);
             }
 
             const generatedTokenIDs = [];
