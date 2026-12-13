@@ -390,6 +390,16 @@
                         }
                     },
                     {
+                        opcode: "growSequenceModel",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "grow sequence model [MODEL] to hidden size [HIDDEN] seed [SEED]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            HIDDEN: {type: Scratch.ArgumentType.NUMBER, defaultValue: 48},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
+                        }
+                    },
+                    {
                         opcode: "trainSequenceModel",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "train sequence model [MODEL] vocabulary [VOCAB] dataset [DATASET] epochs [EPOCHS] learning rate [RATE] BPTT length [WINDOW]",
@@ -2660,7 +2670,26 @@
                 outputBiases
             };
 
+            // New words: keep the optimizer momentum instead of silently
+            // losing it (its arrays are tied to the vocabulary size).
+            let optimizerNote = null;
+            if (addedTokens > 0 && baseModel.optimizer) {
+                const grownAdam = this.growAdamForVocabulary(
+                    baseModel.optimizer, oldVocabularySize, newVocabularySize, E, H
+                );
+
+                if (grownAdam) {
+                    updatedModel.optimizer = grownAdam;
+                    optimizerNote = "Adam state kept and extended for " + addedTokens + " new token(s)";
+                } else {
+                    delete updatedModel.optimizer;
+                    optimizerNote = "saved Adam state did not match the model, so it was dropped";
+                }
+            }
+
             this.validateSequenceModel(updatedModel);
+
+            if (optimizerNote) console.log("GEF vocabulary updated:", optimizerNote + ".");
 
             if (wasLegacyRNN) {
                 console.log("GEF model upgraded: vanilla RNN → GRU.");
@@ -2669,6 +2698,227 @@
             }
 
             return updatedModel;
+        }
+
+
+
+        // Grows saved Adam state when new words are appended to the
+        // vocabulary: embeddings, output weights and output biases gain rows
+        // for the new tokens. Old entries are kept untouched; new entries
+        // start with no momentum and the mean second moment of their group,
+        // the same rule growHiddenSize() uses. Returns null when the saved
+        // state does not match the old model (it is then dropped).
+        growAdamForVocabulary(saved, oldV, newV, E, H) {
+            if (!saved || saved.type !== "adam" || !Number.isInteger(saved.step) || saved.step < 0 ||
+                !saved.m || !saved.v) return null;
+
+            const oldSizes = {emb: oldV * E, oW: oldV * H, oB: oldV};
+            const newSizes = {emb: newV * E, oW: newV * H, oB: newV};
+            const m = {}, v = {};
+
+            for (const name of this.adamParameterNames) {
+                const oldM = saved.m[name], oldVv = saved.v[name];
+                const expected = oldSizes[name] !== undefined ? oldSizes[name] : null;
+
+                if (!Array.isArray(oldM) || !Array.isArray(oldVv) || oldM.length !== oldVv.length ||
+                    (expected !== null && oldM.length !== expected)) return null;
+
+                if (expected === null) {
+                    // GRU matrices do not depend on the vocabulary.
+                    m[name] = oldM.slice();
+                    v[name] = oldVv.slice();
+                    continue;
+                }
+
+                let mean = 0;
+                for (let i = 0; i < oldVv.length; i++) mean += oldVv[i];
+                mean = oldVv.length ? mean / oldVv.length : 0;
+
+                m[name] = oldM.concat(new Array(newSizes[name] - oldM.length).fill(0));
+                v[name] = oldVv.concat(new Array(newSizes[name] - oldVv.length).fill(mean));
+            }
+
+            return {
+                type: "adam", step: saved.step,
+                beta1: saved.beta1, beta2: saved.beta2, epsilon: saved.epsilon,
+                m, v
+            };
+        }
+
+        // --------------------------------------------------
+        // Growing the hidden size
+        // --------------------------------------------------
+        // Returns a NEW model with a larger GRU hidden layer that behaves
+        // exactly like the old one until it is trained further.
+        //
+        // How it keeps everything GEF already learned:
+        //   * every old weight is copied unchanged;
+        //   * the new hidden units get random input/recurrent weights (so
+        //     they can learn different things from each other), zero bias;
+        //   * the connections that would let a new unit influence anything
+        //     (old units' recurrent weights from it, and the output weights
+        //     from it) start at exactly 0, so the old outputs are unchanged.
+        // Training then gradually wires the new units in. Saved Adam state is
+        // grown too: old entries are kept, new entries start with no momentum
+        // and a typical second-moment size (the mean of that group's old
+        // values), so the first updates of the new weights are not oversized.
+        growHiddenSize(model, newHiddenSize, seed) {
+            this.validateSequenceModel(model);
+
+            if (!Number.isInteger(newHiddenSize) || newHiddenSize < 1 || newHiddenSize > 256) {
+                throw new Error("New hidden size must be a whole number from 1 to 256.");
+            }
+
+            if (!Number.isFinite(seed)) {
+                throw new Error("Seed must be a finite number.");
+            }
+
+            const V = model.vocabularySize, E = model.embeddingDimensions;
+            const H = model.hiddenSize, N = newHiddenSize;
+
+            if (N <= H) {
+                throw new Error("Hidden size can only grow. The model already has " + H +
+                    " hidden units; choose a number above " + H + ".");
+            }
+
+            if (V * N + 3 * N * N + 3 * N * E > 2000000) {
+                throw new Error("GRU model would be too large for this browser project at hidden size " + N + ".");
+            }
+
+            const random = this.seededRandom(seed);
+            const inputLimit = Math.sqrt(1 / E);
+            const recurrentLimit = Math.sqrt(1 / N);
+            const extra = N - H;
+
+            const randomRow = (length, limit) => {
+                const row = new Array(length);
+                for (let i = 0; i < length; i++) row[i] = (random() * 2 - 1) * limit;
+                return row;
+            };
+
+            // H x E  ->  N x E : old rows kept, new rows random.
+            const growInput = old => {
+                const out = old.map(row => row.slice());
+                for (let r = 0; r < extra; r++) out.push(randomRow(E, inputLimit));
+                return out;
+            };
+
+            // H x H  ->  N x N : old rows get zeros for the new columns
+            // (old units ignore new units), new rows are random.
+            const growRecurrent = old => {
+                const out = old.map(row => row.concat(new Array(extra).fill(0)));
+                for (let r = 0; r < extra; r++) out.push(randomRow(N, recurrentLimit));
+                return out;
+            };
+
+            const growBias = old => old.concat(new Array(extra).fill(0));
+
+            const grown = {
+                ...model,
+                hiddenSize: N,
+                embeddings: model.embeddings.map(row => row.slice()),
+                tokens: model.tokens.slice(),
+                identity: model.identity && typeof model.identity === "object"
+                    ? JSON.parse(JSON.stringify(model.identity)) : model.identity,
+
+                updateInputWeights: growInput(model.updateInputWeights),
+                updateRecurrentWeights: growRecurrent(model.updateRecurrentWeights),
+                updateBiases: growBias(model.updateBiases),
+
+                resetInputWeights: growInput(model.resetInputWeights),
+                resetRecurrentWeights: growRecurrent(model.resetRecurrentWeights),
+                resetBiases: growBias(model.resetBiases),
+
+                candidateInputWeights: growInput(model.candidateInputWeights),
+                candidateRecurrentWeights: growRecurrent(model.candidateRecurrentWeights),
+                candidateBiases: growBias(model.candidateBiases),
+
+                // V x H -> V x N : new columns are 0, so outputs are unchanged.
+                outputWeights: model.outputWeights.map(row => row.concat(new Array(extra).fill(0))),
+                outputBiases: model.outputBiases.slice()
+            };
+
+            delete grown.optimizer;
+            let optimizerNote = "no saved Adam state";
+
+            const saved = model.optimizer;
+            if (saved && saved.type === "adam" && Number.isInteger(saved.step) && saved.step >= 0 &&
+                saved.m && saved.v) {
+                const oldSizes = {
+                    emb: V * E, uW: H * E, uR: H * H, uB: H, rW: H * E, rR: H * H, rB: H,
+                    cW: H * E, cR: H * H, cB: H, oW: V * H, oB: V
+                };
+                // Where each old entry lives in the new, larger array.
+                const mapIndex = {
+                    uW: i => i, rW: i => i, cW: i => i,
+                    uB: i => i, rB: i => i, cB: i => i,
+                    emb: i => i, oB: i => i,
+                    uR: i => Math.floor(i / H) * N + (i % H),
+                    rR: i => Math.floor(i / H) * N + (i % H),
+                    cR: i => Math.floor(i / H) * N + (i % H),
+                    oW: i => Math.floor(i / H) * N + (i % H)
+                };
+                const newSizes = {
+                    emb: V * E, uW: N * E, uR: N * N, uB: N, rW: N * E, rR: N * N, rB: N,
+                    cW: N * E, cR: N * N, cB: N, oW: V * N, oB: V
+                };
+
+                let usable = true;
+                for (const name of this.adamParameterNames) {
+                    const m = saved.m[name], v = saved.v[name];
+                    if (!Array.isArray(m) || !Array.isArray(v) ||
+                        m.length !== oldSizes[name] || v.length !== oldSizes[name]) {
+                        usable = false;
+                        break;
+                    }
+                }
+
+                if (usable) {
+                    const m = {}, v = {};
+
+                    for (const name of this.adamParameterNames) {
+                        const oldM = saved.m[name], oldV = saved.v[name];
+                        let meanV = 0;
+                        for (let i = 0; i < oldV.length; i++) meanV += oldV[i];
+                        meanV = oldV.length ? meanV / oldV.length : 0;
+
+                        const newM = new Array(newSizes[name]).fill(0);
+                        const newV = new Array(newSizes[name]).fill(meanV);
+
+                        for (let i = 0; i < oldM.length; i++) {
+                            const target = mapIndex[name](i);
+                            newM[target] = oldM[i];
+                            newV[target] = oldV[i];
+                        }
+
+                        m[name] = newM;
+                        v[name] = newV;
+                    }
+
+                    grown.optimizer = {
+                        type: "adam", step: saved.step,
+                        beta1: saved.beta1, beta2: saved.beta2, epsilon: saved.epsilon,
+                        m, v
+                    };
+                    optimizerNote = "Adam state kept and grown (step " + saved.step + ")";
+                } else {
+                    optimizerNote = "saved Adam state did not match the model, so it was dropped";
+                }
+            }
+
+            this.validateSequenceModel(grown);
+
+            console.log("GEF hidden size grown:", H, "->", N,
+                "| parameters:", this.countParameters(model), "->", this.countParameters(grown),
+                "|", optimizerNote);
+            console.log("Existing behaviour is unchanged until training continues.");
+
+            return grown;
+        }
+
+        countParameters(model) {
+            const V = model.vocabularySize, E = model.embeddingDimensions, H = model.hiddenSize;
+            return V * E + 3 * H * E + 3 * H * H + 3 * H + V * H + V;
         }
 
         // Converts output scores into probabilities.
@@ -4807,6 +5057,14 @@
                 this.parseJSON(args.MODEL, "Sequence model"),
                 this.parseJSON(args.VOCAB, "Vocabulary"),
                 this.parseJSON(args.EMBEDDINGS, "Embedding table"),
+                Number(args.SEED)
+            ));
+        }
+
+        growSequenceModel(args) {
+            return this.report(() => this.growHiddenSize(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                Number(args.HIDDEN),
                 Number(args.SEED)
             ));
         }
