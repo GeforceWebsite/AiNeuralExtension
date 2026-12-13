@@ -426,6 +426,39 @@
                         arguments: {
                             MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
                         }
+                    },
+
+                    // Generalization tools: measure learning on unseen text.
+                    {
+                        opcode: "splitDataset",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "split dataset [DATASET] validation fraction [FRACTION] seed [SEED]",
+                        arguments: {
+                            DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"},{"text":"my name is gef"}]'},
+                            FRACTION: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.2},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
+                        }
+                    },
+                    {
+                        opcode: "evaluateSequenceModel",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "evaluate sequence model [MODEL] vocabulary [VOCAB] dataset [DATASET]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'},
+                            DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"}]'}
+                        }
+                    },
+                    {
+                        opcode: "generalizationReport",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "generalization report model [MODEL] vocabulary [VOCAB] training set [TRAIN] validation set [VALIDATION]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'},
+                            TRAIN: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"}]'},
+                            VALIDATION: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"my name is gef"}]'}
+                        }
                     }
                 ]
             };
@@ -2722,6 +2755,161 @@
             };
         }
 
+        // --------------------------------------------------
+        // Generalization tools
+        // --------------------------------------------------
+
+        // Shuffles (seeded) and splits a dataset into training / validation lists.
+        splitDatasetItems(dataset, fraction, seed) {
+            if (!Array.isArray(dataset) || dataset.length < 2) {
+                throw new Error("Dataset must be an array with at least two examples.");
+            }
+
+            if (!Number.isFinite(fraction) || fraction <= 0 || fraction >= 1) {
+                throw new Error("Validation fraction must be greater than 0 and less than 1.");
+            }
+
+            if (!Number.isFinite(seed)) {
+                throw new Error("Seed must be a finite number.");
+            }
+
+            const order = dataset.map((_, index) => index);
+            const random = this.seededRandom(seed);
+
+            for (let i = order.length - 1; i > 0; i--) {
+                const j = Math.floor(random() * (i + 1));
+                const swap = order[i];
+                order[i] = order[j];
+                order[j] = swap;
+            }
+
+            const validationCount = Math.min(
+                dataset.length - 1,
+                Math.max(1, Math.round(dataset.length * fraction))
+            );
+
+            const validation = order.slice(0, validationCount).map(i => dataset[i]);
+            const train = order.slice(validationCount).map(i => dataset[i]);
+
+            // Identical examples on both sides would make validation look too good.
+            const trainKeys = new Set(train.map(item => JSON.stringify(item)));
+            let duplicates = 0;
+            for (const item of validation) {
+                if (trainKeys.has(JSON.stringify(item))) duplicates++;
+            }
+
+            return {
+                train,
+                validation,
+                trainCount: train.length,
+                validationCount: validation.length,
+                validationItemsAlsoInTrain: duplicates
+            };
+        }
+
+        // Next-token metrics for any dataset; the model is never changed.
+        // Loss is averaged per token (not per sequence), so compare the training
+        // and validation numbers from THIS function with each other.
+        async evaluateLanguageModel(model, vocabulary, dataset) {
+            this.validateSequenceModel(model);
+
+            const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
+            const f = this.getFlat(model);
+            const H = f.H, V = f.V;
+
+            let maxSteps = 1;
+            for (const sequence of sequences) {
+                if (sequence.length - 1 > maxSteps) maxSteps = sequence.length - 1;
+            }
+
+            const ws = this.createStepBuffers(H, maxSteps);
+            const logits = new Float64Array(V);
+            const clock = {last: now(), yielded: 0};
+            let tokens = 0, totalLoss = 0, top1 = 0, top5 = 0, unknownTargets = 0;
+
+            for (let s = 0; s < sequences.length; s++) {
+                const sequence = sequences[s];
+
+                for (let t = 0; t < sequence.length - 1; t++) {
+                    this.gruStepFlat(
+                        f, sequence[t],
+                        t === 0 ? ws.zero : ws.Hs,
+                        t === 0 ? 0 : (t - 1) * H,
+                        ws, t
+                    );
+                    this.logitsFlat(f, ws.Hs, t * H, logits);
+
+                    const target = sequence[t + 1];
+                    totalLoss += this.crossEntropyFromLogits(logits, V, target);
+
+                    // Rank of the true token among all allowed tokens.
+                    const targetScore = logits[target];
+                    let rank = 0;
+                    for (let token = 0; token < V; token++) {
+                        if (token === 0 || token === 2) continue;
+                        if (logits[token] > targetScore) rank++;
+                    }
+
+                    if (rank === 0) top1++;
+                    if (rank < 5) top5++;
+                    if (target === 1) unknownTargets++;
+                    tokens++;
+                }
+
+                await this.maybeYield(clock);
+            }
+
+            const loss = totalLoss / tokens;
+            const choices = V - 2;
+
+            return {
+                examples: sequences.length,
+                tokens,
+                loss,
+                perplexity: Math.exp(loss),
+                top1Accuracy: top1 / tokens,
+                top5Accuracy: top5 / tokens,
+                unknownTargetRate: unknownTargets / tokens,
+                chanceLoss: Math.log(choices),
+                chanceTop1Accuracy: 1 / choices
+            };
+        }
+
+        // Compares performance on training text vs unseen text.
+        async buildGeneralizationReport(model, vocabulary, trainSet, validationSet) {
+            const train = await this.evaluateLanguageModel(model, vocabulary, trainSet);
+            const validation = await this.evaluateLanguageModel(model, vocabulary, validationSet);
+
+            const gap = validation.loss - train.loss;
+            const ratio = validation.loss / train.loss;
+            const aboveChance = 1 - validation.loss / validation.chanceLoss;
+
+            // A rough guide only: small datasets give noisy numbers.
+            let reading;
+            if (validation.loss >= validation.chanceLoss * 0.95) {
+                reading = "On unseen text GEF does no better than random guessing (a loss above chance means it is confidently wrong), so what it learned is specific to the training text.";
+            } else if (ratio >= 2) {
+                reading = "Large gap: GEF fits the training text far better than unseen text. It is mostly memorizing.";
+            } else if (ratio >= 1.3) {
+                reading = "Moderate gap: some real patterns were learned, but there is clear memorization on top.";
+            } else {
+                reading = "Small gap: GEF performs similarly on unseen text, which suggests it is learning general patterns.";
+            }
+
+            if (validation.unknownTargetRate > 0.1) {
+                reading += " Note: over 10% of validation tokens are <UNK> (words missing from the vocabulary), which inflates validation loss.";
+            }
+
+            return {
+                train,
+                validation,
+                gap,
+                validationToTrainLossRatio: ratio,
+                validationImprovementOverChance: aboveChance,
+                reading
+            };
+        }
+
         // Sets or changes the model's stored identity without changing its weights.
         setLanguageModelName(model, name) {
             this.validateSequenceModel(model);
@@ -3368,6 +3556,31 @@
         sequenceModelInfo(args) {
             return this.report(() => this.getSequenceModelInfo(
                 this.parseJSON(args.MODEL, "Sequence model")
+            ));
+        }
+
+        splitDataset(args) {
+            return this.report(() => this.splitDatasetItems(
+                this.parseJSON(args.DATASET, "Dataset"),
+                Number(args.FRACTION),
+                Number(args.SEED)
+            ));
+        }
+
+        evaluateSequenceModel(args) {
+            return this.reportAsync(() => this.evaluateLanguageModel(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.DATASET, "Evaluation dataset")
+            ));
+        }
+
+        generalizationReport(args) {
+            return this.reportAsync(() => this.buildGeneralizationReport(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.TRAIN, "Training set"),
+                this.parseJSON(args.VALIDATION, "Validation set")
             ));
         }
 
