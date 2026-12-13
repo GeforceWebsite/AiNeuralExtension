@@ -39,6 +39,8 @@
     // - Training schedule: warmup + cosine learning-rate decay, and with a
     //   validation set the weights from the best validation epoch are the
     //   ones returned (see this.trainingDefaults).
+    // - Optional (off by default): mini-batch updates (trainingDefaults.batchSize)
+    //   and sampled softmax for training (trainingDefaults.sampledSoftmaxNegatives).
     // - Set this.profileTraining = true (or pass {profile: true}) to print a
     //   per-phase timing table after training.
     // =====================================================================
@@ -91,7 +93,21 @@
                 lrSchedule: "cosine",
                 warmupFraction: 0.05,
                 minLearningRateFraction: 0.1,
-                keepBestCheckpoint: true
+                keepBestCheckpoint: true,
+
+                // Sequences per optimizer update. 1 = update after every
+                // sequence (the original behaviour). Larger batches share one
+                // Adam update (much less optimizer work) but need a retested
+                // learning rate. Try 4, 8, 16.
+                batchSize: 1,
+
+                // Sampled softmax for TRAINING only. 0 = exact softmax over the
+                // whole vocabulary (original). N > 0 = score only the correct
+                // tokens plus ~N sampled wrong tokens per sequence. Much faster
+                // for big vocabularies; changes the training objective, so
+                // compare validation loss against the exact setting. Try 256.
+                // Evaluation and generation always use the exact softmax.
+                sampledSoftmaxNegatives: 0
             };
         }
 
@@ -3218,6 +3234,16 @@
                 zeroSlot: maxSteps * H,
                 outPos: new Int32Array(maxSteps),
                 inputSteps: new Int32Array(maxSteps),
+
+                // Mini-batching: gradients keep accumulating while deferUpdate
+                // is true; flushBatch() applies one optimizer step.
+                deferUpdate: false,
+                pendingTargets: 0,
+
+                // Sampled softmax: output rows that received gradient.
+                outTouched: new Uint8Array(V),
+                outTouchedList: [],
+                sampled: opts.sampled ? this.createSampledState(f, maxSteps, opts.sampled) : null,
                 prof: opts.profile ? {
                     forward: 0, output: 0, backward: 0, weightGrad: 0, optimizer: 0,
                     sequences: 0, positions: 0, targets: 0
@@ -3319,10 +3345,13 @@
                 [f.cB, s.gCB, adam.m.cB, adam.v.cB],
                 [f.oW, s.gO, adam.m.oW, adam.v.oW], [f.oB, s.gOB, adam.m.oB, adam.v.oB]
             ];
-            const E = f.E;
+            const E = f.E, H = f.H;
+            // With sampled softmax the last two entries (output weights and
+            // biases) are updated sparsely below instead of densely here.
+            const denseCount = s.sampled ? dense.length - 2 : dense.length;
 
             let sumSquares = 0;
-            for (let k = 0; k < dense.length; k++) {
+            for (let k = 0; k < denseCount; k++) {
                 const g = dense[k][1];
                 const n = g.length;
                 for (let i = 0; i < n; i++) sumSquares += g[i] * g[i];
@@ -3332,6 +3361,19 @@
                 for (let e = 0; e < E; e++) {
                     const g = s.gEmb[o + e];
                     sumSquares += g * g;
+                }
+            }
+
+            if (s.sampled) {
+                const gO = s.gO, gOB = s.gOB;
+                for (let k = 0; k < s.outTouchedList.length; k++) {
+                    const tok = s.outTouchedList[k];
+                    const o = tok * H;
+                    for (let h = 0; h < H; h++) {
+                        const g = gO[o + h];
+                        sumSquares += g * g;
+                    }
+                    sumSquares += gOB[tok] * gOB[tok];
                 }
             }
 
@@ -3349,7 +3391,7 @@
 
             // Identical arithmetic to the previous per-element helper, written
             // as plain loops so the engine can keep everything in registers.
-            for (let k = 0; k < dense.length; k++) {
+            for (let k = 0; k < denseCount; k++) {
                 const param = dense[k][0], grad = dense[k][1];
                 const m = dense[k][2], v = dense[k][3];
                 const n = param.length;
@@ -3383,7 +3425,314 @@
             }
             s.touchedList.length = 0;
 
+            // Sparse ("lazy") Adam for the output layer: only rows that were
+            // candidates in this batch move; other rows keep their moments.
+            if (s.sampled) {
+                const oW = f.oW, oB = f.oB, gO = s.gO, gOB = s.gOB;
+                const mW = adam.m.oW, vW = adam.v.oW, mB = adam.m.oB, vB = adam.v.oB;
+
+                for (let k = 0; k < s.outTouchedList.length; k++) {
+                    const tok = s.outTouchedList[k];
+                    const o = tok * H;
+
+                    for (let h = 0; h < H; h++) {
+                        const i = o + h;
+                        const g = gO[i] * factor;
+                        const mi = b1 * mW[i] + omb1 * g;
+                        const vi = b2 * vW[i] + omb2 * g * g;
+                        mW[i] = mi;
+                        vW[i] = vi;
+                        oW[i] -= stepSize * mi / (Math.sqrt(vi * invC2) + eps);
+                        gO[i] = 0;
+                    }
+
+                    const gb = gOB[tok] * factor;
+                    const mb = b1 * mB[tok] + omb1 * gb;
+                    const vb = b2 * vB[tok] + omb2 * gb * gb;
+                    mB[tok] = mb;
+                    vB[tok] = vb;
+                    oB[tok] -= stepSize * mb / (Math.sqrt(vb * invC2) + eps);
+                    gOB[tok] = 0;
+                    s.outTouched[tok] = 0;
+                }
+                s.outTouchedList.length = 0;
+            }
+
             return norm;
+        }
+
+        // --------------------------------------------------
+        // Optimizer step, mini-batches and sampled softmax
+        // --------------------------------------------------
+
+        // Applies the accumulated gradients (Adam or SGD) and clears them.
+        // `scale` turns the summed gradient into the mean-loss gradient.
+        applyOptimizerStep(f, s, learningRate, scale) {
+            const E = f.E, emb = f.emb;
+            const gUW = s.gUW, gUR = s.gUR, gUB = s.gUB;
+            const gRW = s.gRW, gRR = s.gRR, gRB = s.gRB;
+            const gCW = s.gCW, gCR = s.gCR, gCB = s.gCB;
+            const gEmb = s.gEmb;
+
+            if (s.optimizer === "adam") {
+                s.lastGradNorm = this.applyAdamStep(f, s, learningRate, scale);
+            } else {
+                this.applyClippedUpdate(f.uW, gUW, learningRate, scale);
+                this.applyClippedUpdate(f.uR, gUR, learningRate, scale);
+                this.applyClippedUpdate(f.uB, gUB, learningRate, scale);
+                this.applyClippedUpdate(f.rW, gRW, learningRate, scale);
+                this.applyClippedUpdate(f.rR, gRR, learningRate, scale);
+                this.applyClippedUpdate(f.rB, gRB, learningRate, scale);
+                this.applyClippedUpdate(f.cW, gCW, learningRate, scale);
+                this.applyClippedUpdate(f.cR, gCR, learningRate, scale);
+                this.applyClippedUpdate(f.cB, gCB, learningRate, scale);
+                this.applyClippedUpdate(f.oW, s.gO, learningRate, scale);
+                this.applyClippedUpdate(f.oB, s.gOB, learningRate, scale);
+
+                for (let i = 0; i < s.touchedList.length; i++) {
+                    const tokenID = s.touchedList[i];
+                    const o = tokenID * E;
+
+                    for (let e = 0; e < E; e++) {
+                        let v = gEmb[o + e] * scale;
+                        if (v > 5) v = 5; else if (v < -5) v = -5;
+                        emb[o + e] -= learningRate * v;
+                        gEmb[o + e] = 0;
+                    }
+
+                    s.touched[tokenID] = 0;
+                }
+                s.touchedList.length = 0;
+            }
+
+            // Plain-SGD with sampled softmax uses the dense update above;
+            // just reset the sparse bookkeeping.
+            if (s.outTouchedList.length > 0) {
+                for (let k = 0; k < s.outTouchedList.length; k++) s.outTouched[s.outTouchedList[k]] = 0;
+                s.outTouchedList.length = 0;
+            }
+        }
+
+        // Applies one optimizer update for everything accumulated so far.
+        flushBatch(f, s, learningRate) {
+            if (s.pendingTargets <= 0) return;
+
+            const started = s.prof ? now() : 0;
+            this.applyOptimizerStep(f, s, learningRate, 1 / s.pendingTargets);
+            s.pendingTargets = 0;
+            for (let e = 0; e < f.E; e++) f.emb[e] = 0;
+            if (s.prof) s.prof.optimizer += now() - started;
+        }
+
+        // Sampling tables for sampled softmax. `config.counts` holds how often
+        // each token is a training target; negatives are drawn from
+        // (count + 1)^0.75 so frequent tokens are drawn more, but every
+        // ordinary token (not PAD/BOS) can still appear.
+        createSampledState(f, maxSteps, config) {
+            const V = f.V, H = f.H;
+            const K = config.negatives;
+            const weights = new Float64Array(V);
+            const cdf = new Float64Array(V);
+            let total = 0;
+
+            for (let token = 0; token < V; token++) {
+                if (token !== 0 && token !== 2) {
+                    const count = config.counts ? config.counts[token] : 0;
+                    weights[token] = Math.pow(count + 1, 0.75);
+                }
+                total += weights[token];
+                cdf[token] = total;
+            }
+
+            const q = new Float64Array(V);
+            for (let token = 0; token < V; token++) q[token] = weights[token] / total;
+
+            const capacity = K + maxSteps;
+
+            return {
+                K, total, cdf, q,
+                random: this.seededRandom(Number.isFinite(config.seed) ? config.seed : 12345),
+                cand: new Int32Array(capacity),
+                candPos: new Int32Array(V).fill(-1),
+                logQ: new Float64Array(capacity),
+                cB: new Float64Array(capacity),
+                cW: new Float64Array(capacity * H),
+                gW: new Float64Array(capacity * H),
+                gB: new Float64Array(capacity),
+                score: new Float64Array(4 * capacity)
+            };
+        }
+
+        // One negative token, never PAD or BOS (they have zero weight).
+        sampleToken(sm) {
+            const x = sm.random() * sm.total;
+            const cdf = sm.cdf;
+            let lo = 0, hi = cdf.length - 1;
+
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (cdf[mid] > x) hi = mid; else lo = mid + 1;
+            }
+
+            return lo;
+        }
+
+        // Softmax over the n candidate scores at score[off ...], turned into
+        // the gradient (probability - one-hot) in place. Returns the loss.
+        sampledSoftmaxDelta(score, off, n, targetIdx) {
+            let maximum = -Infinity;
+            for (let c = 0; c < n; c++) {
+                if (score[off + c] > maximum) maximum = score[off + c];
+            }
+
+            if (!Number.isFinite(maximum)) {
+                throw new Error("Model generated an invalid output score.");
+            }
+
+            let total = 0;
+            for (let c = 0; c < n; c++) {
+                const e = Math.exp(score[off + c] - maximum);
+                score[off + c] = e;
+                total += e;
+            }
+
+            if (!Number.isFinite(total) || total <= 0) {
+                throw new Error("Could not calculate output probabilities.");
+            }
+
+            const inverse = 1 / total;
+            for (let c = 0; c < n; c++) score[off + c] *= inverse;
+
+            const loss = -Math.log(Math.max(score[off + targetIdx], 1e-12));
+            score[off + targetIdx] -= 1;
+            return loss;
+        }
+
+        // Output layer for one sequence using sampled softmax. Candidates are
+        // the sequence's own target tokens plus K sampled tokens, shared by
+        // every position. Scores get the usual log-expected-count correction
+        // so the sampled loss approximates the full softmax loss. Adds to
+        // gO / gOB (touched rows only) and dhOut. Returns the summed loss.
+        sampledOutputPass(f, s, tokenIDs, M, Hs) {
+            const H = f.H, oW = f.oW, oB = f.oB;
+            const sm = s.sampled;
+            const outPos = s.outPos, dh = s.dhOut;
+            const candPos = sm.candPos, cand = sm.cand, logQ = sm.logQ;
+            const cW = sm.cW, cB = sm.cB, gW = sm.gW, gB = sm.gB, score = sm.score;
+
+            let n = 0;
+
+            for (let g = 0; g < M; g++) {
+                const token = tokenIDs[outPos[g] + 1];
+                if (candPos[token] < 0) { candPos[token] = n; cand[n++] = token; }
+            }
+
+            for (let i = 0; i < sm.K; i++) {
+                const token = this.sampleToken(sm);
+                if (candPos[token] < 0) { candPos[token] = n; cand[n++] = token; }
+            }
+
+            // Gather the candidate rows into one compact matrix.
+            const logK = Math.log(sm.K);
+            for (let c = 0; c < n; c++) {
+                const token = cand[c];
+                const src = token * H, dst = c * H;
+                for (let h = 0; h < H; h++) cW[dst + h] = oW[src + h];
+                cB[c] = oB[token];
+                logQ[c] = logK + Math.log(sm.q[token]);
+            }
+            gW.fill(0, 0, n * H);
+            gB.fill(0, 0, n);
+
+            let totalLoss = 0;
+            const cap = sm.score.length / 4;
+            let g = 0;
+
+            // 4 positions at a time: every candidate row is loaded once per
+            // 4 positions instead of once per position.
+            for (; g + 4 <= M; g += 4) {
+                const b0 = outPos[g] * H, b1 = outPos[g + 1] * H;
+                const b2 = outPos[g + 2] * H, b3 = outPos[g + 3] * H;
+                const o1 = cap, o2 = 2 * cap, o3 = 3 * cap;
+
+                for (let c = 0; c < n; c++) {
+                    const row = c * H;
+                    const base = cB[c] - logQ[c];
+                    let v0 = base, v1 = base, v2 = base, v3 = base;
+
+                    for (let h = 0; h < H; h++) {
+                        const w = cW[row + h];
+                        v0 += w * Hs[b0 + h]; v1 += w * Hs[b1 + h];
+                        v2 += w * Hs[b2 + h]; v3 += w * Hs[b3 + h];
+                    }
+
+                    score[c] = v0; score[o1 + c] = v1; score[o2 + c] = v2; score[o3 + c] = v3;
+                }
+
+                totalLoss += this.sampledSoftmaxDelta(score, 0, n, candPos[tokenIDs[outPos[g] + 1]]);
+                totalLoss += this.sampledSoftmaxDelta(score, o1, n, candPos[tokenIDs[outPos[g + 1] + 1]]);
+                totalLoss += this.sampledSoftmaxDelta(score, o2, n, candPos[tokenIDs[outPos[g + 2] + 1]]);
+                totalLoss += this.sampledSoftmaxDelta(score, o3, n, candPos[tokenIDs[outPos[g + 3] + 1]]);
+
+                for (let c = 0; c < n; c++) {
+                    const d0 = score[c], d1 = score[o1 + c], d2 = score[o2 + c], d3 = score[o3 + c];
+                    if (d0 === 0 && d1 === 0 && d2 === 0 && d3 === 0) continue;
+
+                    gB[c] += d0 + d1 + d2 + d3;
+                    const row = c * H;
+
+                    for (let h = 0; h < H; h++) {
+                        const w = cW[row + h];
+                        gW[row + h] += d0 * Hs[b0 + h] + d1 * Hs[b1 + h] + d2 * Hs[b2 + h] + d3 * Hs[b3 + h];
+                        dh[b0 + h] += w * d0; dh[b1 + h] += w * d1;
+                        dh[b2 + h] += w * d2; dh[b3 + h] += w * d3;
+                    }
+                }
+            }
+
+            // Remaining 1-3 positions, one at a time.
+            for (; g < M; g++) {
+                const t = outPos[g];
+                const b = t * H;
+
+                for (let c = 0; c < n; c++) {
+                    const row = c * H;
+                    let v = cB[c] - logQ[c];
+                    for (let h = 0; h < H; h++) v += cW[row + h] * Hs[b + h];
+                    score[c] = v;
+                }
+
+                totalLoss += this.sampledSoftmaxDelta(score, 0, n, candPos[tokenIDs[t + 1]]);
+
+                for (let c = 0; c < n; c++) {
+                    const d = score[c];
+                    if (d === 0) continue;
+
+                    gB[c] += d;
+                    const row = c * H;
+                    for (let h = 0; h < H; h++) {
+                        gW[row + h] += d * Hs[b + h];
+                        dh[b + h] += cW[row + h] * d;
+                    }
+                }
+            }
+
+            // Scatter back into the global gradient rows.
+            const gO = s.gO, gOB = s.gOB;
+            for (let c = 0; c < n; c++) {
+                const token = cand[c];
+                const dst = token * H, src = c * H;
+                for (let h = 0; h < H; h++) gO[dst + h] += gW[src + h];
+                gOB[token] += gB[c];
+
+                if (!s.outTouched[token]) {
+                    s.outTouched[token] = 1;
+                    s.outTouchedList.push(token);
+                }
+                candPos[token] = -1;
+            }
+
+            return totalLoss;
         }
 
         // param -= lr * clip(grad * scale); gradient is cleared as it goes.
@@ -3482,6 +3831,13 @@
 
             const buf = this.blockBufferFor(logits, V);
             let g = 0;
+
+            // Sampled softmax handles every position in one go; the exact
+            // loops below then have nothing left to do.
+            if (s.sampled && M > 0) {
+                totalLoss += this.sampledOutputPass(f, s, tokenIDs, M, Hs);
+                g = M;
+            }
 
             for (; g + 4 <= M; g += 4) {
                 if (clock && now() - clock.last >= 20) yield;
@@ -3654,37 +4010,11 @@
             lap("weightGrad");
 
             // Average gradients over trained (assistant) tokens, then clip.
-            const scale = 1 / targetCount;
-
-            if (s.optimizer === "adam") {
-                s.lastGradNorm = this.applyAdamStep(f, s, learningRate, scale);
+            // With mini-batching the update waits for flushBatch().
+            if (s.deferUpdate) {
+                s.pendingTargets += targetCount;
             } else {
-                this.applyClippedUpdate(f.uW, gUW, learningRate, scale);
-                this.applyClippedUpdate(f.uR, gUR, learningRate, scale);
-                this.applyClippedUpdate(f.uB, gUB, learningRate, scale);
-                this.applyClippedUpdate(f.rW, gRW, learningRate, scale);
-                this.applyClippedUpdate(f.rR, gRR, learningRate, scale);
-                this.applyClippedUpdate(f.rB, gRB, learningRate, scale);
-                this.applyClippedUpdate(f.cW, gCW, learningRate, scale);
-                this.applyClippedUpdate(f.cR, gCR, learningRate, scale);
-                this.applyClippedUpdate(f.cB, gCB, learningRate, scale);
-                this.applyClippedUpdate(f.oW, s.gO, learningRate, scale);
-                this.applyClippedUpdate(f.oB, s.gOB, learningRate, scale);
-
-                for (let i = 0; i < s.touchedList.length; i++) {
-                    const tokenID = s.touchedList[i];
-                    const o = tokenID * E;
-
-                    for (let e = 0; e < E; e++) {
-                        let v = gEmb[o + e] * scale;
-                        if (v > 5) v = 5; else if (v < -5) v = -5;
-                        emb[o + e] -= learningRate * v;
-                        gEmb[o + e] = 0;
-                    }
-
-                    s.touched[tokenID] = 0;
-                }
-                s.touchedList.length = 0;
+                this.applyOptimizerStep(f, s, learningRate, 1 / targetCount);
             }
 
             for (let e = 0; e < E; e++) emb[e] = 0;
@@ -3786,7 +4116,30 @@
             const warmupFraction = Math.min(0.5, Math.max(0, Number(pick("warmupFraction", 0)) || 0));
             const minFraction = Math.min(1, Math.max(0, Number(pick("minLearningRateFraction", 0.1))));
             const keepBestCheckpoint = !!pick("keepBestCheckpoint", false);
-            const totalUpdates = sequences.length * epochs;
+
+            // Mini-batch size and optional sampled softmax (see trainingDefaults).
+            const batchSize = Math.max(1, Math.floor(Number(pick("batchSize", 1)) || 1));
+            const negativesWanted = Math.max(0, Math.floor(Number(pick("sampledSoftmaxNegatives", 0)) || 0));
+            const useSampled = negativesWanted > 0 && (model.vocabularySize - 2) > 2 * negativesWanted;
+
+            if (useSampled) {
+                const counts = new Float64Array(model.vocabularySize);
+                for (const sequence of sequences) {
+                    for (let t = 0; t < sequence.tokens.length - 1; t++) {
+                        if (!sequence.targetMask || sequence.targetMask[t] === 1) counts[sequence.tokens[t + 1]]++;
+                    }
+                }
+                state.sampled = this.createSampledState(flat, maxSteps, {
+                    negatives: negativesWanted,
+                    counts,
+                    seed: Number.isFinite(opts.seed) && opts.seed > 0 ? opts.seed + 977 : 12345
+                });
+            } else if (negativesWanted > 0) {
+                console.log("Sampled softmax skipped: the vocabulary is too small for", negativesWanted, "negatives.");
+            }
+            state.deferUpdate = batchSize > 1;
+
+            const totalUpdates = Math.ceil(sequences.length / batchSize) * epochs;
             const warmupSteps = Math.round(totalUpdates * warmupFraction);
             let updateNumber = 0;
             const learningRateHistory = [];
@@ -3883,20 +4236,38 @@
                 // For reproducible benchmarks pass this.seededRandom(seed) here.
                 const order = this.shuffleArray(sequences.map((_, index) => index), shuffleRandom);
 
+                let inBatch = 0;
+
                 for (const sequenceIndex of order) {
                     const sequence = sequences[sequenceIndex];
-                    const stepRate = this.learningRateAt(
-                        updateNumber++, totalUpdates, learningRate, scheduleName, warmupSteps, minFraction
-                    );
-                    lastRate = stepRate;
+
+                    // One learning-rate step per optimizer update.
+                    if (inBatch === 0) {
+                        lastRate = this.learningRateAt(
+                            updateNumber++, totalUpdates, learningRate, scheduleName, warmupSteps, minFraction
+                        );
+                    }
+                    const stepRate = lastRate;
+
                     updateLoss += await this.runGenerator(
                         this.trainSequenceGen(flat, sequence.tokens, stepRate, bpttLength, state, clock, sequence.targetMask),
                         clock
                     );
                     tokensTrained += sequence.targetCount;
 
+                    if (batchSize > 1) {
+                        inBatch++;
+                        if (inBatch >= batchSize) {
+                            this.flushBatch(flat, state, stepRate);
+                            inBatch = 0;
+                        }
+                    }
+
                     await this.maybeYield(clock);
                 }
+
+                // Last, smaller batch of the epoch.
+                if (inBatch > 0) this.flushBatch(flat, state, lastRate);
 
                 phaseEnd(timings.training, trainMark);
                 learningRateHistory.push(lastRate);
@@ -3983,6 +4354,9 @@
 
             console.log("========== GEF GRU TRAINING COMPLETE ==========");
             console.log("Kernels:", wasmActive ? "WebAssembly SIMD" : "JavaScript");
+            console.log("Batch size:", batchSize, "| output layer:",
+                useSampled ? "sampled softmax (" + negativesWanted + " negatives)" : "exact softmax",
+                "| optimizer updates:", updateNumber);
             console.log("Learning rate schedule:", scheduleName,
                 "| warmup steps:", warmupSteps, "| last rate:", lastRate);
             if (restoredBest) {
@@ -4052,6 +4426,10 @@
                 bestValidationEpoch,
                 adamStep: state.adam ? state.adam.step : 0,
                 kernel: wasmActive ? "wasm-simd" : "javascript",
+                batchSize,
+                outputLayer: useSampled ? "sampled-softmax" : "exact-softmax",
+                sampledNegatives: useSampled ? negativesWanted : 0,
+                optimizerUpdates: updateNumber,
                 lrSchedule: scheduleName,
                 warmupSteps,
                 learningRateHistory,
