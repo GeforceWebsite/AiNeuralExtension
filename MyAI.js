@@ -2091,9 +2091,9 @@
             };
         }
 
-        // Generates a reply one token at a time from a text prompt.
-        // The prompt's trailing EOS is removed so the model continues the prompt
-        // instead of treating the prompt as a completed sequence.
+        
+        // Generates a reply one token at a time.
+        // Repetition penalties reduce loops such as "gef gef gef".
         generateLanguageResponse(prompt, model, vocabulary, maxTokens) {
             this.validateSequenceModel(model);
             this.validateVocabulary(vocabulary);
@@ -2102,39 +2102,31 @@
                 throw new Error("The prompt must be text.");
             }
 
-            // The vocabulary and model must assign the same ID to every token.
             if (vocabulary.tokens.length !== model.vocabularySize ||
-                vocabulary.tokens.some((token, index) => token !== model.tokens[index])) {
-                throw new Error("The supplied vocabulary does not match the model's vocabulary. Update the model before generating text.");
+                vocabulary.tokens.some((token, index) =>
+                    token !== model.tokens[index])) {
+                throw new Error("The supplied vocabulary does not match the model.");
             }
 
-            if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) {
-                throw new Error("Maximum tokens must be a whole number from 1 to 512.");
+            if (!Number.isInteger(maxTokens) ||
+                maxTokens < 1 || maxTokens > 512) {
+                throw new Error("Maximum tokens must be from 1 to 512.");
             }
 
-            // Encoding adds BOS at the start and EOS at the end.
-            // Keep BOS, but remove the final EOS because this is an unfinished prompt.
+            // Encode the prompt.
             const promptIDs = this.encodeTextToIDs(prompt, vocabulary);
-            if (promptIDs.length > 0 && promptIDs[promptIDs.length - 1] === 3) {
+
+            // Remove EOS because the prompt is unfinished.
+            if (promptIDs[promptIDs.length - 1] === 3) {
                 promptIDs.pop();
-            }
-
-            if (promptIDs.length === 0) {
-                promptIDs.push(2);
-            }
-
-            if (promptIDs.length > 512) {
-                throw new Error("The prompt is too long. Use no more than 510 text tokens.");
             }
 
             const H = model.hiddenSize;
             let hidden = new Array(H).fill(0);
 
-            // Read the prompt through the recurrent layer once to build its context.
-            // We do not calculate every vocabulary prediction at every prompt position.
+            // Process the prompt through the recurrent network.
             for (const tokenID of promptIDs) {
                 const embedding = model.embeddings[tokenID];
-                const previousHidden = hidden;
                 const nextHidden = new Array(H);
 
                 for (let h = 0; h < H; h++) {
@@ -2145,7 +2137,7 @@
                     }
 
                     for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * previousHidden[j];
+                        value += model.recurrentWeights[h][j] * hidden[j];
                     }
 
                     nextHidden[h] = Math.tanh(value);
@@ -2155,13 +2147,19 @@
             }
 
             const generatedTokenIDs = [];
+            const repetitionCounts = new Map();
+
             let stoppedByEOS = false;
+            let stoppedByRepetitionGuard = false;
 
             for (let step = 0; step < maxTokens; step++) {
-                // Predict the next token from the current hidden state.
                 const logits = new Array(model.vocabularySize);
 
-                for (let tokenID = 0; tokenID < model.vocabularySize; tokenID++) {
+                // Calculate output scores.
+                for (let tokenID = 0;
+                    tokenID < model.vocabularySize;
+                    tokenID++) {
+
                     let score = model.outputBiases[tokenID];
 
                     for (let h = 0; h < H; h++) {
@@ -2171,39 +2169,104 @@
                     logits[tokenID] = score;
                 }
 
-                const probabilities = this.softmaxLanguage(logits);
+                // REPETITION PENALTY:
+                // Words already generated become less likely.
+                for (const [tokenID, count] of repetitionCounts.entries()) {
+                    if (tokenID !== 3) {
+                        logits[tokenID] -= 2.5 + (count - 1) * 1.5;
+                    }
+                }
 
-                // PAD and BOS are structural tokens, so do not generate them as reply text.
-                // EOS remains available because it tells generation when to stop.
-                let bestTokenID = -1;
-                let bestProbability = -Infinity;
+                const generatedLength = generatedTokenIDs.length;
 
-                for (let tokenID = 0; tokenID < probabilities.length; tokenID++) {
+                const previousToken = generatedLength > 0
+                    ? generatedTokenIDs[generatedLength - 1]
+                    : -1;
+
+                const precedingToken = generatedLength > 1
+                    ? generatedTokenIDs[generatedLength - 2]
+                    : -1;
+
+                // Prevent immediate word repetition and repeated three-token phrases.
+                for (let tokenID = 0; tokenID < logits.length; tokenID++) {
                     if (tokenID === 0 || tokenID === 2) continue;
 
-                    const probability = probabilities[tokenID];
-                    if (Number.isFinite(probability) && probability > bestProbability) {
-                        bestProbability = probability;
+                    if (tokenID === previousToken) {
+                        logits[tokenID] -= 1000000;
+                        continue;
+                    }
+
+                    if (generatedLength >= 2) {
+                        let repeatsTrigram = false;
+
+                        for (let i = 0; i <= generatedLength - 3; i++) {
+                            if (
+                                generatedTokenIDs[i] === precedingToken &&
+                                generatedTokenIDs[i + 1] === previousToken &&
+                                generatedTokenIDs[i + 2] === tokenID
+                            ) {
+                                repeatsTrigram = true;
+                                break;
+                            }
+                        }
+
+                        if (repeatsTrigram) {
+                            logits[tokenID] -= 1000000;
+                        }
+                    }
+                }
+
+                // Convert adjusted scores into probabilities.
+                const probabilities = this.softmaxLanguage(logits);
+
+                let bestTokenID = -1;
+                let bestProbability = -1;
+
+                for (let tokenID = 0;
+                    tokenID < probabilities.length;
+                    tokenID++) {
+
+                    if (tokenID === 0 || tokenID === 2) continue;
+
+                    if (Number.isFinite(probabilities[tokenID]) &&
+                        probabilities[tokenID] > bestProbability) {
+
+                        bestProbability = probabilities[tokenID];
                         bestTokenID = tokenID;
                     }
                 }
 
                 if (bestTokenID === -1) {
-                    throw new Error("The model could not select a valid next token.");
+                    throw new Error("Could not select a valid next token.");
                 }
 
-                // EOS is a stop signal, not part of the visible reply.
+                // EOS ends the response.
                 if (bestTokenID === 3) {
                     stoppedByEOS = true;
                     break;
                 }
 
+                // Save the generated token.
                 generatedTokenIDs.push(bestTokenID);
 
-                // Feed the generated token back into the recurrent layer for the
-                // next prediction. This avoids reprocessing the entire prompt each time.
+                repetitionCounts.set(
+                    bestTokenID,
+                    (repetitionCounts.get(bestTokenID) || 0) + 1
+                );
+
+                // Emergency protection against six identical consecutive tokens.
+                if (generatedTokenIDs.length >= 6) {
+                    const tail = generatedTokenIDs.slice(-6);
+
+                    if (tail.every(id => id === tail[0])) {
+                        generatedTokenIDs.splice(-6);
+                        stoppedByRepetitionGuard = true;
+                        break;
+                    }
+                }
+
+                // Feed the generated word back into the RNN.
                 const embedding = model.embeddings[bestTokenID];
-                const previousHidden = hidden;
                 const nextHidden = new Array(H);
 
                 for (let h = 0; h < H; h++) {
@@ -2214,7 +2277,7 @@
                     }
 
                     for (let j = 0; j < H; j++) {
-                        value += model.recurrentWeights[h][j] * previousHidden[j];
+                        value += model.recurrentWeights[h][j] * hidden[j];
                     }
 
                     nextHidden[h] = Math.tanh(value);
@@ -2224,12 +2287,17 @@
             }
 
             return {
-                text: this.decodeIDsToText(generatedTokenIDs, vocabulary),
+                text: this.decodeIDsToText(
+                    generatedTokenIDs,
+                    vocabulary
+                ),
                 tokenIDs: generatedTokenIDs,
                 generatedTokenCount: generatedTokenIDs.length,
-                stoppedByEOS
+                stoppedByEOS,
+                stoppedByRepetitionGuard
             };
         }
+
 
         // Extracts the model's current embeddings into the 0.6B table format.
         extractModelEmbeddings(model) {
