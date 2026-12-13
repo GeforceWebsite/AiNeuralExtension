@@ -1668,11 +1668,7 @@
 
                 hidden = nextHidden;
 
-                console.log(
-                    "After processing token:",
-                    vocabulary.tokens[tokenID],
-                    hidden.map(value => Number(value.toFixed(4)))
-                );
+                
 
                 const logits = new Array(model.vocabularySize);
 
@@ -1725,6 +1721,11 @@
                 }
 
                 hidden = nextHidden;
+                console.log(
+                    "After processing token:",
+                    vocabulary.tokens[tokenID],
+                    hidden.map(value => Number(value.toFixed(4)))
+                );
                 hiddenStates[t] = hidden.slice();
             }
 
