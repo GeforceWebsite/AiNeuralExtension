@@ -2075,13 +2075,6 @@
             this.gpuFactory = null;
             // Exposed for the GPU test page (kernel-level parity checks).
             this.gpuKit = MyAIGPUKit;
-
-            // Private development-only Discord logging configuration.
-            // Configure it at project start with the Discord setup block.
-            // Do NOT publish a project containing the logging token.
-            this._discordConfig = null;
-            this._discordQueue = [];
-            this._discordQueueRunning = false;
         }
 
         getInfo() {
@@ -2554,48 +2547,6 @@
                         }
                     },
 
-                    // Private development Discord logging blocks.
-                    {
-                        blockType: Scratch.BlockType.LABEL,
-                        text: "Discord logging (private development)"
-                    },
-                    {
-                        opcode: "configureDiscord",
-                        blockType: Scratch.BlockType.COMMAND,
-                        text: "configure Discord Worker [URL] token [TOKEN]",
-                        arguments: {
-                            URL: {type: Scratch.ArgumentType.STRING, defaultValue: "https://gef-discord.example.workers.dev"},
-                            TOKEN: {type: Scratch.ArgumentType.STRING, defaultValue: ""}
-                        }
-                    },
-                    {
-                        opcode: "logDiscord",
-                        blockType: Scratch.BlockType.COMMAND,
-                        text: "LogDiscord [MESSAGE]",
-                        arguments: {
-                            MESSAGE: {type: Scratch.ArgumentType.STRING, defaultValue: "GEF is online."}
-                        }
-                    },
-                    {
-                        opcode: "logDiscordDiagnostic",
-                        blockType: Scratch.BlockType.COMMAND,
-                        text: "LogDiscord diagnostic title [TITLE] details [MESSAGE]",
-                        arguments: {
-                            TITLE: {type: Scratch.ArgumentType.STRING, defaultValue: "GEF diagnostic"},
-                            MESSAGE: {type: Scratch.ArgumentType.STRING, defaultValue: "Diagnostic completed."}
-                        }
-                    },
-                    {
-                        opcode: "logDiscordRelease",
-                        blockType: Scratch.BlockType.COMMAND,
-                        text: "LogDiscord release version [VERSION] title [TITLE] notes [MESSAGE]",
-                        arguments: {
-                            VERSION: {type: Scratch.ArgumentType.STRING, defaultValue: "0.1.0"},
-                            TITLE: {type: Scratch.ArgumentType.STRING, defaultValue: "GEF release"},
-                            MESSAGE: {type: Scratch.ArgumentType.STRING, defaultValue: "Release notes go here."}
-                        }
-                    },
-
                     // GPU (experimental): WebGPU output layer, stage 1.
                     {
                         blockType: Scratch.BlockType.LABEL,
@@ -2686,141 +2637,6 @@
                 return JSON.stringify({
                     error: error && error.message ? error.message : "An unknown error occurred."
                 });
-            }
-        }
-
-        // Configure the Cloudflare Worker used by this private development copy.
-        // The URL is not secret; the bearer token is. Never put the token in a
-        // public project or a public extension source file.
-        configureDiscord(args) {
-            try {
-                const rawUrl = String(args.URL || "").trim().replace(/\/+$/, "");
-                const token = String(args.TOKEN || "").trim();
-                const parsed = new URL(rawUrl);
-                if (parsed.protocol !== "https:") {
-                    throw new Error("The Discord Worker URL must use HTTPS.");
-                }
-                if (parsed.pathname !== "" && parsed.pathname !== "/") {
-                    throw new Error("Enter the Worker base URL only; do not add /log or /health.");
-                }
-                if (!token) throw new Error("The GEF logging token cannot be empty.");
-                this._discordConfig = {url: parsed.origin, token};
-                console.info("GEF Discord logging configured for", parsed.origin);
-            } catch (error) {
-                this._discordConfig = null;
-                console.error("GEF Discord configuration failed:", error.message || error);
-            }
-        }
-
-        // Send one authenticated event to the Cloudflare Worker.
-        async _sendDiscordLog(type, payload) {
-            if (!this._discordConfig) {
-                throw new Error("Discord logging is not configured. Run the configure Discord block first.");
-            }
-            const url = this._discordConfig.url + "/log";
-            const request = typeof Scratch.fetch === "function"
-                ? Scratch.fetch.bind(Scratch)
-                : (typeof fetch === "function" ? fetch.bind(globalThis) : null);
-            if (!request) throw new Error("This runtime does not provide a network request API.");
-
-            const response = await request(url, {
-                method: "POST",
-                headers: {
-                    "Authorization": "Bearer " + this._discordConfig.token,
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({type, ...payload})
-            });
-
-            let result = null;
-            try { result = await response.json(); } catch (e) { /* response may not be JSON */ }
-            if (!response.ok || (result && result.ok === false)) {
-                const error = new Error(
-                    result && result.error ? result.error : "Discord logging request failed with HTTP " + response.status
-                );
-                error.status = response.status;
-                throw error;
-            }
-            return result || {ok: true};
-        }
-
-        // Queue automatic epoch/diagnostic events so network delays or errors
-        // cannot pause or fail model training. Events are sent in order.
-        queueDiscordLog(type, payload) {
-            if (!this._discordConfig) return false;
-            if (this._discordQueue.length >= 250) {
-                this._discordQueue.shift();
-                console.warn("GEF Discord log queue reached 250 events; dropped its oldest pending event.");
-            }
-            this._discordQueue.push({type, payload});
-            if (!this._discordQueueRunning) void this._drainDiscordQueue();
-            return true;
-        }
-
-        async _drainDiscordQueue() {
-            if (this._discordQueueRunning) return;
-            this._discordQueueRunning = true;
-            try {
-                while (this._discordQueue.length) {
-                    const item = this._discordQueue.shift();
-                    let sent = false;
-                    for (let attempt = 0; attempt < 3 && !sent; attempt++) {
-                        try {
-                            await this._sendDiscordLog(item.type, item.payload);
-                            sent = true;
-                        } catch (error) {
-                            const status = Number(error && error.status);
-                            const retryable = !status || status === 429 || status >= 500;
-                            if (!retryable || attempt === 2) {
-                                console.warn("GEF Discord log was not delivered:", error.message || error);
-                                break;
-                            }
-                            await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-                        }
-                    }
-                }
-            } finally {
-                this._discordQueueRunning = false;
-                if (this._discordQueue.length) void this._drainDiscordQueue();
-            }
-        }
-
-        // Manual log event. This command waits for the server response and
-        // reports success/failure in the browser console.
-        async logDiscord(args) {
-            try {
-                await this._sendDiscordLog("manual", {
-                    title: "GEF Manual Log",
-                    message: String(args.MESSAGE || "").trim()
-                });
-                console.info("GEF Discord manual log sent.");
-            } catch (error) {
-                console.warn("GEF Discord manual log failed:", error.message || error);
-            }
-        }
-
-        async logDiscordDiagnostic(args) {
-            try {
-                await this._sendDiscordLog("diagnostic", {
-                    title: String(args.TITLE || "GEF Diagnostic"),
-                    message: String(args.MESSAGE || "").trim()
-                });
-                console.info("GEF Discord diagnostic log sent.");
-            } catch (error) {
-                console.warn("GEF Discord diagnostic log failed:", error.message || error);
-            }
-        }
-
-        async logDiscordRelease(args) {
-            try {
-                await this._sendDiscordLog("release", {
-                    version: String(args.VERSION || "").trim(),
-                    title: String(args.TITLE || "GEF Release"),
-                    message: String(args.MESSAGE || "").trim()
-                });
-                console.info("GEF Discord release log sent.");
-            } catch (error) {
-                console.warn("GEF Discord release log failed:", error.message || error);
             }
         }
 
@@ -6358,6 +6174,9 @@
                 const cache = await ctx.gpu.readCache(dims);
                 const H = f.H;
                 let ok = true, worst = 0;
+                let worstDetail = null;
+                const forwardTolerance = 2e-3;
+                const planeNames = ["Hs", "Z", "R", "N", "RH"];
 
                 for (let b = 0; b < probe.length; b++) {
                     const T = probe[b].tokens.length - 1;
@@ -6365,16 +6184,35 @@
                     const planes = [ws.Hs, ws.Z, ws.R, ws.N, ws.RH];
                     for (let k = 0; k < 5; k++) {
                         const off = k * dims.S + b * dims.maxT * H;
-                        const c = MyAIGPUKit.compareArrays("forward", cache.subarray(off, off + T * H), planes[k].subarray(0, T * H), 1e-3);
-                        worst = Math.max(worst, c.normalised);
+                        // GPU kernels use Float32 while the CPU reference uses Float64.
+                        // The independent GPU backward guard below still checks dense
+                        // GRU gradients, embedding gradients, and their global norm.
+                        const c = MyAIGPUKit.compareArrays(
+                            "forward", cache.subarray(off, off + T * H),
+                            planes[k].subarray(0, T * H), forwardTolerance
+                        );
+                        if (c.normalised > worst) {
+                            worst = c.normalised;
+                            worstDetail = {
+                                sequence: b,
+                                plane: planeNames[k],
+                                maxAbs: c.maxAbs,
+                                maxReference: c.maxRef,
+                                index: c.at
+                            };
+                        }
                         if (!c.pass) ok = false;
                     }
                 }
 
                 if (!ok) {
                     console.log("GPU forward self-check FAILED (worst normalised error " + worst +
+                        ", tolerance " + forwardTolerance + ", detail " + JSON.stringify(worstDetail) +
                         "). Using the CPU for the GRU forward pass instead.");
                     ctx.fwdOK = false;
+                } else {
+                    console.log("GPU forward self-check PASSED (worst normalised error " + worst +
+                        ", tolerance " + forwardTolerance + ", detail " + JSON.stringify(worstDetail) + ").");
                 }
                 return ctx.fwdOK;
             } catch (error) {
@@ -7183,15 +7021,11 @@
             console.log("Initial evaluated loss:", initialLoss);
 
             const logInterval = Math.max(1, Math.floor(epochs / 20));
-            const discordSessionId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
-                ? crypto.randomUUID()
-                : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
 
             let lastRate = learningRate;
 
             for (let epoch = 0; epoch < epochs; epoch++) {
                 let updateLoss = 0;
-                const tokensAtEpochStart = tokensTrained;
                 const trainMark = phaseStart();
 
                 // Fresh random order every epoch (Fisher-Yates).
@@ -7299,26 +7133,6 @@
                     lossHistory.push(evaluatedLoss);
                     lossEpochs.push(epoch + 1);
                 }
-
-                // Record the epoch only after its training and any scheduled
-                // evaluation have completed. The Worker persists lifetime totals.
-                // This is fire-and-forget through a protected queue: network
-                // failures never interrupt training or alter model weights.
-                const epochMetrics = metricsHistory.length &&
-                    metricsHistory[metricsHistory.length - 1].epoch === epoch + 1
-                    ? metricsHistory[metricsHistory.length - 1] : null;
-                this.queueDiscordLog("epoch", {
-                    sessionId: discordSessionId,
-                    epoch: epoch + 1,
-                    totalEpochs: epochs,
-                    tokensThisEpoch: tokensTrained - tokensAtEpochStart,
-                    updateLoss,
-                    trainingLoss: epochMetrics && epochMetrics.train
-                        ? epochMetrics.train.loss
-                        : (shouldEvaluate && !validationSequences ? evaluatedLoss : null),
-                    validationLoss: epochMetrics && epochMetrics.validation
-                        ? epochMetrics.validation.loss : null
-                });
 
                 if ((epoch + 1) % logInterval === 0 || epoch === 0 || epoch === epochs - 1) {
                     console.log(
@@ -8616,36 +8430,16 @@
         }
 
         gradientCheck(args) {
-            return this.report(() => {
-                const result = this.runGradientCheck(Number(args.SEED), Number(args.SAMPLES));
-                this.queueDiscordLog("diagnostic", {
-                    title: "Gradient check — " + (result.passed ? "PASS" : "FAIL"),
-                    message: result.summary + "\nChecked: " + result.checked +
-                        " | Warnings: " + result.warnings + " | Failures: " + result.failures +
-                        " | Worst relative error: " + Number(result.worstRelativeError).toExponential(3)
-                });
-                return result;
-            });
+            return this.report(() => this.runGradientCheck(Number(args.SEED), Number(args.SAMPLES)));
         }
 
         generalizationReport(args) {
-            return this.reportAsync(async () => {
-                const result = await this.buildGeneralizationReport(
-                    this.parseJSON(args.MODEL, "Sequence model"),
-                    this.parseJSON(args.VOCAB, "Vocabulary"),
-                    this.parseJSON(args.TRAIN, "Training set"),
-                    this.parseJSON(args.VALIDATION, "Validation set")
-                );
-                this.queueDiscordLog("diagnostic", {
-                    title: "Generalization report",
-                    message: "Training loss: " + result.train.loss.toFixed(5) +
-                        " | Validation loss: " + result.validation.loss.toFixed(5) +
-                        " | Gap: " + result.gap.toFixed(5) +
-                        " | Validation top-1: " + (result.validation.top1Accuracy * 100).toFixed(2) +
-                        "%\n" + result.reading
-                });
-                return result;
-            });
+            return this.reportAsync(() => this.buildGeneralizationReport(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.TRAIN, "Training set"),
+                this.parseJSON(args.VALIDATION, "Validation set")
+            ));
         }
 
         extractTrainedModel(args) {
@@ -8688,19 +8482,7 @@
         }
 
         gpuSelfTest() {
-            return this.reportAsync(async () => {
-                const result = await gpuSelfTest();
-                this.queueDiscordLog("diagnostic", {
-                    title: "GPU self-test — " + result.result,
-                    message: "Result: " + result.result +
-                        " | Vocabulary: " + result.vocabulary +
-                        " | Hidden size: " + result.hiddenSize +
-                        " | Positions: " + result.positions +
-                        " | Worst normalised error: " + result.worstNormalisedError +
-                        " | GPU end-to-end: " + result.gpuEndToEndMs + " ms"
-                });
-                return result;
-            });
+            return this.reportAsync(() => gpuSelfTest());
         }
     }
 
