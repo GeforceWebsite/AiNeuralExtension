@@ -1,0 +1,134 @@
+
+name: Sync Engine.js from Latest Release
+
+on:
+  release:
+    types: [published]
+
+  # Allows you to run it manually for existing releases.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-engine:
+    name: Update Engine Branch
+
+    # Run for Engine releases, or when manually triggered.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.release.tag_name, 'Engine')
+
+    runs-on: ubuntu-latest
+
+    steps:
+      # Download the main repository first.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      # Find the newest Engine release and download Engine.js.
+      - name: Download latest Engine.js
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for latest Engine release..."
+
+          LATEST_RELEASE=$(
+            gh api --paginate \
+              "repos/${GH_REPO}/releases?per_page=100" \
+              --jq '
+                .[] |
+                select(
+                  .draft == false and
+                  .prerelease == false and
+                  (.tag_name | startswith("Engine"))
+                ) |
+                [.published_at, .tag_name] |
+                @tsv
+              ' |
+              sort |
+              tail -n 1
+          )
+
+          if [ -z "$LATEST_RELEASE" ]; then
+            echo "No published Engine releases found."
+            exit 1
+          fi
+
+          LATEST_TAG="${LATEST_RELEASE#*$'\t'}"
+
+          echo "Latest release: $LATEST_TAG"
+
+          mkdir -p "$RUNNER_TEMP/engine-release"
+
+          gh release download "$LATEST_TAG" \
+            --repo "$GH_REPO" \
+            --pattern "Engine.js" \
+            --dir "$RUNNER_TEMP/engine-release"
+
+          if [ ! -s "$RUNNER_TEMP/engine-release/Engine.js" ]; then
+            echo "Engine.js was not downloaded."
+            exit 1
+          fi
+
+          echo "LATEST_ENGINE_TAG=$LATEST_TAG" >> "$GITHUB_ENV"
+
+          echo "Engine.js downloaded successfully."
+
+      # Create Engine branch if necessary, otherwise update it.
+      - name: Prepare Engine branch
+        run: |
+          set -euo pipefail
+
+          if git ls-remote --exit-code --heads origin Engine >/dev/null 2>&1; then
+            echo "Engine branch exists."
+
+            git fetch origin Engine
+            git checkout -B Engine origin/Engine
+          else
+            echo "Creating Engine branch."
+
+            git checkout -b Engine
+          fi
+
+      # Copy the release asset into the branch's root directory.
+      - name: Install Engine.js into branch
+        run: |
+          set -euo pipefail
+
+          cp "$RUNNER_TEMP/engine-release/Engine.js" ./Engine.js
+
+          echo "Engine.js copied into Engine branch."
+
+          ls -lh Engine.js
+
+      # Commit and upload the updated file to GitHub.
+      - name: Push updated Engine.js
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Engine.js
+
+          if git diff --cached --quiet; then
+            echo "Engine.js is already up to date."
+          else
+            git commit \
+              -m "Update Engine.js from ${LATEST_ENGINE_TAG}"
+          fi
+
+          git push origin HEAD:refs/heads/Engine
+
+          echo "Successfully updated Engine branch."
