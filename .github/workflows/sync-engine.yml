@@ -1,0 +1,76 @@
+
+name: Update Engine Branch
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  update-engine:
+    # Only run for releases with tags beginning with Engine.
+    if: startsWith(github.event.release.tag_name, 'Engine')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Find latest Engine release and download
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          LATEST_TAG=$(gh api \
+            "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '[.[] |
+              select(
+                .draft == false and
+                .prerelease == false and
+                (.tag_name | startswith("Engine"))
+              )
+            ] | sort_by(.published_at) | last | .tag_name')
+
+          if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
+            echo "No Engine release found."
+            exit 1
+          fi
+
+          echo "Downloading $LATEST_TAG"
+
+          mkdir -p downloaded
+
+          gh release download "$LATEST_TAG" \
+            --repo "$GH_REPO" \
+            --pattern "Engine.js" \
+            --dir downloaded
+
+          test -s downloaded/Engine.js
+
+      - name: Checkout Engine branch
+        uses: actions/checkout@v4
+        with:
+          ref: Engine
+          path: engine-branch
+
+      - name: Replace Engine.js
+        run: |
+          set -euo pipefail
+
+          cp downloaded/Engine.js engine-branch/Engine.js
+
+          cd engine-branch
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Engine.js
+
+          if git diff --cached --quiet; then
+            echo "Already up to date."
+          else
+            git commit -m "Update Engine.js from latest release"
+            git push origin HEAD:Engine
+          fi
