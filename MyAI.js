@@ -1,6 +1,8 @@
 (function (Scratch) {
     "use strict";
 
+    // GEF ENGINE 8: fixes GPU GRU-weight readback (COPY_SRC) and logs Adam-state restoration.
+
     // =====================================================================
     // COMBINED BUILD: My AI (CPU engine) + MyAIGPU (WebGPU) in ONE extension.
     // Everything the GPU does is optional and falls back to the CPU engine:
@@ -1429,7 +1431,7 @@
                 const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
                 const mk = (size, usage, label) => d.createBuffer({size: Math.max(16, Math.ceil(size / 4) * 4), usage, label});
                 const b = this.b;
-                b.gw = mk(gwLen * 4, S | CD, "gruWeights");
+                b.gw = mk(gwLen * 4, S | CD | CS, "gruWeights");
                 b.seq = mk((this.maxSeqs + this.maxCacheRows) * 4, S | CD, "gruSeq");
                 b.cache = mk(this.maxCacheRows * 5 * H * 4, S | CD | CS, "gruCache");
                 b.idx = mk(P * 4, S | CD, "gatherIdx");
@@ -7053,6 +7055,7 @@
                 profile: opts.profile !== undefined ? !!opts.profile : this.profileTraining
             });
             const resumedAdam = !!restored;
+            console.log("Optimizer state restored from input model:", resumedAdam);
             const wasmActive = await this.attachWasm(flat, state);
             const clock = {last: now(), yielded: 0};
 
