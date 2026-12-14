@@ -1,6 +1,14 @@
 (function (Scratch) {
     "use strict";
 
+    // GEF ENGINE 10.1: padding-aware chunking. A batch is split into
+    // length-sorted sub-batches chosen to minimise padded rows plus a per-chunk
+    // overhead (an exact optimum, no change to the summed gradients). An online
+    // tuner measures whether splitting really pays on this GPU and keeps the
+    // faster policy. The chunk check now also compares the output-bias gradient
+    // (gOB). Opt-in "length-pooled" batch layout: much less padding, bounded
+    // change to how sequences are grouped.
+    //
     // GEF ENGINE 10: training performance. On top of Engine 9 (chunked GPU
     // backward, one Adam update per batch, pooled buffers, memory diagnostics):
     //   9  adaptive batch-size recommendation (arithmetic from the device's
@@ -1246,6 +1254,109 @@
             }
         }
 
+
+        // Chooses, by measurement, how aggressively a batch is split into
+        // length-sorted chunks. Candidates differ in `overheadRows`: the price of one
+        // extra chunk expressed in padded rows (Infinity = never split beyond what
+        // memory requires, the Engine 9/10 behaviour, always candidate 0 and the
+        // fallback). Every candidate gets `trials` counted batches in round-robin
+        // order (after `warmup` uncounted baseline batches); the winner is the one
+        // with the lowest median time per real token, and it must beat the baseline
+        // by `margin` to be adopted. The test repeats every `recheckEvery` batches,
+        // because the best choice depends on the GPU and on the data.
+        class PaddingTuner {
+            constructor(candidates, o) {
+                const opt = o || {};
+                this.candidates = candidates;
+                this.trials = Math.max(1, opt.trials || 4);
+                this.warmup = Math.max(0, opt.warmup === undefined ? 3 : opt.warmup);
+                this.recheckEvery = Math.max(10, opt.recheckEvery || 400);
+                this.margin = opt.margin === undefined ? 0.03 : opt.margin;
+                this.chosen = candidates[0];
+                this.samples = new Map();
+                this.decisions = [];
+                this.sinceDecision = 0;
+                this.pending = 0;
+                this._schedule(this.warmup, this.trials);
+            }
+
+            _schedule(warm, trials) {
+                this.queue = [];
+                for (let i = 0; i < warm; i++) this.queue.push({c: this.candidates[0], counted: false});
+                for (let t = 0; t < trials; t++) for (const c of this.candidates) this.queue.push({c, counted: true});
+                this.samples = new Map(this.candidates.map(c => [c.name, []]));
+                this.exploring = true;
+            }
+
+            // -> {candidate, counted}. counted batches must be passed to record().
+            pick() {
+                if (this.queue.length) {
+                    const item = this.queue.shift();
+                    if (item.counted) this.pending++;
+                    return item;
+                }
+                return {c: this.chosen, counted: false};
+            }
+
+            record(name, ms, realTokens) {
+                const list = this.samples.get(name);
+                if (!list || !(realTokens > 0) || !Number.isFinite(ms)) { this.pending = Math.max(0, this.pending - 1); return; }
+                this.pending = Math.max(0, this.pending - 1);
+                list.push(ms / realTokens);
+                if (this.exploring && !this.queue.length && this.pending === 0) this._decide();
+            }
+
+            noteBatch() {
+                if (this.exploring) return;
+                if (++this.sinceDecision >= this.recheckEvery) {
+                    this.sinceDecision = 0;
+                    this._schedule(0, Math.max(2, Math.floor(this.trials / 2)));
+                }
+            }
+
+            _median(list) {
+                if (!list.length) return null;
+                const a = list.slice().sort((x, y) => x - y);
+                const m = a.length >> 1;
+                return a.length % 2 ? a[m] : 0.5 * (a[m - 1] + a[m]);
+            }
+
+            _decide() {
+                const base = this.candidates[0];
+                const med = new Map();
+                for (const c of this.candidates) med.set(c.name, this._median(this.samples.get(c.name)));
+                let best = base, bestV = med.get(base.name);
+                for (const c of this.candidates) {
+                    const v = med.get(c.name);
+                    if (v !== null && bestV !== null && v < bestV) { best = c; bestV = v; }
+                }
+                const baseV = med.get(base.name);
+                const adopt = best !== base && baseV !== null && bestV < baseV * (1 - this.margin);
+                this.chosen = adopt ? best : base;
+                const msPerKToken = {};
+                for (const c of this.candidates) { const v = med.get(c.name); msPerKToken[c.name] = v === null ? null : +(v * 1000).toFixed(4); }
+                this.decisions.push({chosen: this.chosen.name, msPerKToken, samples: this.candidates.map(c => this.samples.get(c.name).length)});
+                if (this.decisions.length > 12) this.decisions.shift();
+                this.exploring = false;
+                this.sinceDecision = 0;
+            }
+
+            summary() {
+                return {chosen: this.chosen.name, exploring: this.exploring, decisions: this.decisions.slice(),
+                    candidates: this.candidates.map(c => ({name: c.name, overheadRows: Number.isFinite(c.overheadRows) ? c.overheadRows : "never split"}))};
+            }
+        }
+
+        const DEFAULT_PADDING_CANDIDATES = [
+            {name: "whole", overheadRows: Infinity},
+            {name: "split-4096", overheadRows: 4096},
+            {name: "split-1024", overheadRows: 1024},
+            {name: "split-256", overheadRows: 256}
+        ];
+        // One tuner per model shape for the whole page session, so a new training
+        // run does not have to repeat the exploration.
+        const PADDING_TUNERS = new Map();
+
         const MB = 1024 * 1024;
 
         // ------------------------------------------------------------------
@@ -2196,7 +2307,94 @@
             // ordered longest-first so chunks hold similar lengths and carry little
             // padding; opts.sortByLength === false keeps the given order.
             // The summed gradients do not depend on how the batch is split.
-            planChunks(seqs, opts) { return MyAIGPU.planChunksFor(this, seqs, opts); }
+            // Turns the padding options into a concrete overhead for this batch.
+            //   paddingPolicy  "off" (default for direct calls: Engine 9/10 behaviour),
+            //                  "auto" (the tuner decides), "aggressive" (split a lot),
+            //                  or a number = chunkOverheadRows
+            //   chunkOverheadRows  explicit number (>= 0) overrides the policy
+            //   maxChunksPerBatch  upper limit for padding-driven splitting (default 8)
+            // Padding-aware splitting needs the length-sorted order and chunking.
+            _resolvePadding(opts) {
+                const o = opts || {};
+                if (o.sortByLength === false || o.allowChunking === false) return o;
+                let pol = o.paddingPolicy;
+                if (typeof pol === "number") { o.chunkOverheadRows = pol; pol = "fixed"; }
+                if (Number.isFinite(o.chunkOverheadRows) && o.chunkOverheadRows >= 0) {
+                    return {...o, _pad: {name: "fixed-" + o.chunkOverheadRows, counted: false}};
+                }
+                if (pol === "aggressive") {
+                    return {...o, chunkOverheadRows: 256, maxChunksPerBatch: o.maxChunksPerBatch || 16,
+                        _pad: {name: "aggressive", counted: false}};
+                }
+                if (pol === "auto") {
+                    if (!this.padTuner) {
+                        const key = this.V + "x" + this.H + "x" + (this.E || 0);
+                        if (!PADDING_TUNERS.has(key)) PADDING_TUNERS.set(key, new PaddingTuner(DEFAULT_PADDING_CANDIDATES, o.paddingTuner));
+                        this.padTuner = PADDING_TUNERS.get(key);
+                    }
+                    const item = this.padTuner.pick();
+                    return {...o, chunkOverheadRows: item.c.overheadRows, _pad: {name: item.c.name, counted: item.counted}};
+                }
+                return o;
+            }
+
+            planChunks(seqs, opts) {
+                const o = this._resolvePadding(opts);
+                const plan = MyAIGPU.planChunksFor(this, seqs, o);
+                plan.policyName = o._pad ? o._pad.name : null;
+                plan.policyCounted = !!(o._pad && o._pad.counted);
+                return plan;
+            }
+
+            // Called when a batch finished: feeds the tuner and the padding statistics.
+            _noteBatch(plan, ms) {
+                this.stats.baselineRows = (this.stats.baselineRows || 0) + (plan.baselineRows || plan.rows);
+                this.stats.baselineChunks = (this.stats.baselineChunks || 0) + (plan.baselineChunks || plan.chunks.length);
+                if (this.padTuner) {
+                    if (plan.policyCounted) this.padTuner.record(plan.policyName, ms, plan.realTokens);
+                    else this.padTuner.noteBatch();
+                }
+            }
+
+            // Optimal split of a LENGTH-SORTED (longest first) list into consecutive
+            // chunks. A chunk of n sequences costs overheadRows + n * (its longest
+            // length); this minimises the total exactly (dynamic programming over
+            // every possible cut, O(n^2) at worst), subject to the chunk caps. If the
+            // optimum has more than maxChunks chunks the overhead is doubled until it
+            // does not. Returns [[start, end), ...] over the sorted list.
+            static partitionByPadding(lens, seqLimit, rowLimit, overheadRows, maxChunks) {
+                const n = lens.length;
+                const solve = F => {
+                    const best = new Float64Array(n + 1).fill(Infinity);
+                    const from = new Int32Array(n + 1).fill(-1);
+                    const used = new Int32Array(n + 1);          // chunks in the best plan so far
+                    best[0] = 0;
+                    for (let j = 1; j <= n; j++) {
+                        // chunk = [i, j): longest first, so its height is lens[i]; growing
+                        // the chunk only raises the height and the count, so stop at a cap.
+                        for (let i = j - 1; i >= 0; i--) {
+                            const cnt = j - i, T = lens[i];
+                            if (cnt > seqLimit || cnt * T > rowLimit) break;
+                            const cost = best[i] + F + cnt * T;
+                            // equal cost: prefer fewer chunks (matters when the overhead is 0)
+                            if (cost < best[j] || (cost === best[j] && used[i] + 1 < used[j])) {
+                                best[j] = cost; from[j] = i; used[j] = used[i] + 1;
+                            }
+                        }
+                    }
+                    const ranges = [];
+                    for (let j = n; j > 0; j = from[j]) ranges.push([from[j], j]);
+                    ranges.reverse();
+                    return ranges;
+                };
+                let F = Math.max(0, overheadRows);
+                let ranges = solve(F);
+                for (let guard = 0; ranges.length > maxChunks && guard < 40; guard++) {
+                    F = Math.max(F * 2, 1);
+                    ranges = solve(F);
+                }
+                return ranges;
+            }
 
             // The planning itself needs only the two caps, so it also runs without a device.
             static planChunksFor(caps, seqs, opts) {
@@ -2218,25 +2416,49 @@
                 }
                 const order = new Array(B);
                 for (let i = 0; i < B; i++) order[i] = i;
-                if (o.sortByLength !== false) order.sort((a, c) => (lens[c] - lens[a]) || (a - c));
+                const sorted = o.sortByLength !== false;
+                if (sorted) order.sort((a, c) => (lens[c] - lens[a]) || (a - c));
 
-                const chunks = [];
-                let cur = null;
-                for (const i of order) {
-                    const T = lens[i];
-                    if (cur) {
-                        const maxT = Math.max(cur.maxT, T);
-                        if (cur.order.length + 1 <= seqLimit && (cur.order.length + 1) * maxT <= rowLimit) {
-                            cur.order.push(i);
-                            cur.maxT = maxT;
-                            continue;
+                // What memory alone would force (longest-first greedy fill).
+                const greedy = () => {
+                    const out = [];
+                    let cur = null;
+                    for (let k = 0; k < B; k++) {
+                        const T = lens[order[k]];
+                        if (cur) {
+                            const maxT = Math.max(cur.maxT, T);
+                            if (cur.end - cur.start + 1 <= seqLimit && (cur.end - cur.start + 1) * maxT <= rowLimit) {
+                                cur.end = k + 1;
+                                cur.maxT = maxT;
+                                continue;
+                            }
+                            out.push(cur);
                         }
-                        chunks.push(cur);
+                        cur = {start: k, end: k + 1, maxT: T};
                     }
-                    cur = {order: [i], maxT: T};
-                }
-                chunks.push(cur);
+                    out.push(cur);
+                    return out;
+                };
+                let spans = greedy();
+                let baselineRows = 0;
+                for (const c of spans) baselineRows += (c.end - c.start) * c.maxT;
+                const baselineChunks = spans.length;
 
+                // Padding-aware sub-batching (exact: only changes how the same
+                // sequences are grouped, never which gradients are summed).
+                const F = o.chunkOverheadRows;
+                if (sorted && Number.isFinite(F) && F >= 0 && o.allowChunking !== false && B > 1) {
+                    const sortedLens = order.map(i => lens[i]);
+                    const maxChunks = Math.max(1, Math.floor(o.maxChunksPerBatch || 8));
+                    const ranges = MyAIGPU.partitionByPadding(sortedLens, seqLimit, rowLimit, F, maxChunks);
+                    const cand = ranges.map(([a, b]) => ({start: a, end: b, maxT: sortedLens[a]}));
+                    let rows = 0;
+                    for (const c of cand) rows += (c.end - c.start) * c.maxT;
+                    // Use it only if it is better under the same cost model.
+                    if (cand.length * F + rows < baselineChunks * F + baselineRows) spans = cand;
+                }
+
+                const chunks = spans.map(c => ({order: order.slice(c.start, c.end), maxT: c.maxT}));
                 if (o.allowChunking === false && chunks.length > 1) {
                     throw new GpuFailure("batch-too-large",
                         "The batch needs " + chunks.length + " GPU chunks but chunking is switched off.",
@@ -2252,7 +2474,9 @@
                     rows += c.rows;
                 }
                 return {chunks, maxRows, maxSeqs, rows, realTokens: real,
-                    paddingRatio: rows > 0 ? 1 - real / rows : 0};
+                    paddingRatio: rows > 0 ? 1 - real / rows : 0,
+                    baselineRows, baselineChunks,
+                    baselinePaddingRatio: baselineRows > 0 ? 1 - real / baselineRows : 0};
             }
 
             // One chunk through forward, output layer, BPTT and the weight-gradient
@@ -2433,8 +2657,10 @@
                 this.stats.realTokens += plan.realTokens;
                 this.stats.chunkMs += ms;
                 this.stats.maxChunksInBatch = Math.max(this.stats.maxChunksInBatch, plan.chunks.length);
+                this._noteBatch(plan, ms);
                 this.lastBatch = {sequences: B, chunks: chunkInfo, rows: plan.rows, realTokens: plan.realTokens,
-                    paddingRatio: +plan.paddingRatio.toFixed(4), ms: +ms.toFixed(2)};
+                    paddingRatio: +plan.paddingRatio.toFixed(4), baselinePaddingRatio: +(plan.baselinePaddingRatio || 0).toFixed(4),
+                    policy: plan.policyName || "off", ms: +ms.toFixed(2)};
 
                 const res = {M, seqLoss, sumSqOut, sumSqGru, plan: this.lastBatch, chunks: plan.chunks.length,
                     dims: lastDims, single};
@@ -2726,8 +2952,10 @@
                 this.stats.fastBatches++;
                 if (prepHit) this.stats.prepHits++;
                 if (pipeline && n > 1) this.stats.pipelinedChunks += n;
+                this._noteBatch(plan, ms);
                 this.lastBatch = {sequences: B, chunks: chunkInfo, rows: plan.rows, realTokens: plan.realTokens,
-                    paddingRatio: +plan.paddingRatio.toFixed(4), ms: +ms.toFixed(2), fused, pipeline, prepared: prepHit};
+                    paddingRatio: +plan.paddingRatio.toFixed(4), baselinePaddingRatio: +(plan.baselinePaddingRatio || 0).toFixed(4),
+                    policy: plan.policyName || "off", ms: +ms.toFixed(2), fused, pipeline, prepared: prepHit};
 
                 const lastCp = prep.chunks[n - 1];
                 const lastDims = {B: lastCp.B, maxT: lastCp.maxT, S: lastCp.B * lastCp.maxT * H};
@@ -2828,7 +3056,10 @@
                     buffers,
                     pool: this.pool.report(),
                     totals: {...st, avgChunksPerBatch: st.batches ? +(st.chunks / st.batches).toFixed(3) : 0,
-                        paddingRatio: st.rows ? +(1 - st.realTokens / st.rows).toFixed(4) : 0},
+                        paddingRatio: st.rows ? +(1 - st.realTokens / st.rows).toFixed(4) : 0,
+                        paddingRatioWithoutSplitting: st.baselineRows ? +(1 - st.realTokens / st.baselineRows).toFixed(4) : 0,
+                        paddedRowsSaved: Math.max(0, (st.baselineRows || 0) - st.rows),
+                        paddingPolicy: this.padTuner ? this.padTuner.summary() : null},
                     lastBatch: this.lastBatch,
                     fast: {...this.fast}, stagingCopies: this.stagingCopies,
                     deviceLost: this.deviceLost ? String(this.deviceLost.message || this.deviceLost.reason) : null
@@ -2857,7 +3088,7 @@
         }
 
         return {
-            MyAIGPU, GpuFailure, GpuBufferPool, classifyGpuError, WGSL, PAD, BOS,
+            MyAIGPU, GpuFailure, GpuBufferPool, PaddingTuner, DEFAULT_PADDING_CANDIDATES, classifyGpuError, WGSL, PAD, BOS,
             cpuOutputLayerReference, cpuGRUForward,
             packMaskedPositions, scatterDhOut, compareArrays, seqPack, packChunk
         };
@@ -3054,6 +3285,16 @@
                 gpuChunkRows: 0,
                 gpuChunkSequences: 0,
                 gpuSortChunksByLength: true,
+                //   Padding-aware sub-batching (Engine 10.1). Splits a length-sorted
+                //   batch into chunks of similar length (same gradients, fewer padded
+                //   rows). gpuPaddingPolicy: "auto" (measure and keep the faster
+                //   policy), "off" (Engine 9/10 chunking), "aggressive", or a number
+                //   (= price of one extra chunk, in padded rows).
+                gpuPaddingPolicy: "auto",
+                gpuMaxChunksPerBatch: 8,
+                //   batchLayout "length-pooled" (see createBatchLayout): batches of
+                //   similar length drawn from random pools of batchPoolFactor batches.
+                batchPoolFactor: 16,
                 gpuMinVocabulary: 1000,
                 // Engine 10 performance switches. Set the first four to false (and keep
                 // batchLayout "random", autoBatchSize false) to run exactly like Engine 9.
@@ -3061,7 +3302,7 @@
                 gpuPipeline: true,        // submit chunk k+1 before reading back chunk k
                 precomputeBatches: true,  // packed upload arrays, prefetch of the next batch
                 datasetCache: true,       // tokenize an unchanged dataset only once
-                batchLayout: "random",    // or "length-bucketed" (see createBatchLayout)
+                batchLayout: "random",    // or "length-bucketed" / "length-pooled" (see createBatchLayout)
                 autoBatchSize: false      // true: use the recommended batch size (GPU runs)
             };
 
@@ -6330,9 +6571,41 @@
         //     chunks, and the packed GPU upload arrays can be reused across epochs.
         //     It changes which sequences are averaged together, so compare validation
         //     loss before adopting it.
-        createBatchLayout(kind, sequences, batchSize, random) {
+        //   "length-pooled": every epoch the shuffled sequences are cut into pools of
+        //     poolFactor batches; inside a pool they are sorted by length and cut into
+        //     batches, then ALL batches are shuffled. Batches hold similar lengths
+        //     (little padding) but their members change every epoch, so the grouping
+        //     bias of "length-bucketed" is much smaller. It still changes which
+        //     sequences share an update: compare validation loss before adopting it.
+        createBatchLayout(kind, sequences, batchSize, random, poolFactor) {
             const N = sequences.length;
             const all = () => sequences.map((_, index) => index);
+            if (kind === "length-pooled" && batchSize >= 2 && N > batchSize) {
+                const pool = Math.max(1, Math.floor(poolFactor || 16)) * batchSize;
+                let current = [];
+                return {
+                    kind: "length-pooled", preps: new Map(), prepBytes: 0,
+                    nextOrder: () => {
+                        const idx = this.shuffleArray(all(), random);
+                        const full = [], partial = [];
+                        for (let p = 0; p < N; p += pool) {
+                            const slice = idx.slice(p, p + pool);
+                            slice.sort((a, c) => sequences[c].tokens.length - sequences[a].tokens.length);   // stable
+                            for (let b = 0; b < slice.length; b += batchSize) {
+                                const batch = slice.slice(b, b + batchSize);
+                                (batch.length === batchSize ? full : partial).push(batch);
+                            }
+                        }
+                        this.shuffleArray(full, random);
+                        current = full.concat(partial);                  // the short batch stays last
+                        const order = [];
+                        for (const batch of current) for (const j of batch) order.push(j);
+                        return order;
+                    },
+                    idOf: () => null,
+                    groupAt: bi => current[bi].map(j => sequences[j])
+                };
+            }
             if (kind !== "length-bucketed" || batchSize < 2 || N <= batchSize) {
                 return {
                     kind: "random", preps: new Map(), prepBytes: 0,
@@ -8005,6 +8278,7 @@
                     const sEmb = flat(split.emb);
                     const eC1 = MyAIGPUKit.compareArrays("chunked GRU gradients", split.res.debug.gg, whole.res.debug.gg, 1e-4);
                     const eC2 = MyAIGPUKit.compareArrays("chunked output gradients", split.res.debug.gO, whole.res.debug.gO, 1e-4);
+                    const eC2b = MyAIGPUKit.compareArrays("chunked output bias gradients", split.res.debug.gOB, whole.res.debug.gOB, 1e-4);
                     const eC3 = sEmb.keys.join() === wholeEmb.keys.join()
                         ? MyAIGPUKit.compareArrays("chunked embedding gradients", sEmb.vals, wholeEmb.vals, 1e-4)
                         : {pass: false, normalised: "row sets differ"};
@@ -8012,14 +8286,49 @@
                     const normWhole = Math.sqrt(whole.res.sumSqOut + whole.res.sumSqGru);
                     const normSplit = Math.sqrt(split.res.sumSqOut + split.res.sumSqGru);
                     const normOK = Math.abs(normSplit - normWhole) <= 1e-4 * Math.max(normWhole, 1e-12);
-                    if (split.res.chunks < 2 || !(eC1.pass && eC2.pass && eC3.pass && eC4.pass && normOK)) {
+                    if (split.res.chunks < 2 || !(eC1.pass && eC2.pass && eC2b.pass && eC3.pass && eC4.pass && normOK)) {
                         console.log("GPU backward chunk check FAILED (" + split.res.chunks + " chunks; GRU " + eC1.normalised +
-                            ", output " + eC2.normalised + ", embeddings " + eC3.normalised + ", loss " + eC4.normalised +
+                            ", output " + eC2.normalised + ", output bias " + eC2b.normalised +
+                            ", embeddings " + eC3.normalised + ", loss " + eC4.normalised +
                             "). Chunked gradients must equal unchunked gradients; using the CPU backward pass instead.");
                         return false;
                     }
                     chunkNote = "chunked (" + split.res.chunks + " chunks) matches unchunked to " +
-                        Math.max(eC1.normalised, eC2.normalised).toExponential(1);
+                        Math.max(eC1.normalised, eC2.normalised, eC2b.normalised).toExponential(1);
+
+                    // (2b) padding-aware sub-batching: same sequences, grouped by length
+                    // into chunks of different heights. Must give the same gradients too;
+                    // if it does not, only this optimisation is switched off.
+                    if (ctx.chunkOpts && ctx.chunkOpts.paddingPolicy && ctx.chunkOpts.paddingPolicy !== "off") {
+                        const lensP = probe.map(q => q.tokens.length - 1);
+                        if (Math.max(...lensP) === Math.min(...lensP)) {
+                            chunkNote += "; padding-aware split not exercised (probe lengths are equal)";
+                        } else {
+                            const pad = await run({sortByLength: true, chunkOverheadRows: 0, maxChunksPerBatch: 64});
+                            const pEmb = flat(pad.emb);
+                            const parts = [
+                                MyAIGPUKit.compareArrays("padding-aware GRU gradients", pad.res.debug.gg, whole.res.debug.gg, 1e-4),
+                                MyAIGPUKit.compareArrays("padding-aware output gradients", pad.res.debug.gO, whole.res.debug.gO, 1e-4),
+                                MyAIGPUKit.compareArrays("padding-aware output bias gradients", pad.res.debug.gOB, whole.res.debug.gOB, 1e-4),
+                                MyAIGPUKit.compareArrays("padding-aware losses", pad.res.seqLoss, whole.res.seqLoss, 1e-4),
+                                pEmb.keys.join() === wholeEmb.keys.join()
+                                    ? MyAIGPUKit.compareArrays("padding-aware embedding gradients", pEmb.vals, wholeEmb.vals, 1e-4)
+                                    : {pass: false, normalised: Infinity}
+                            ];
+                            const nP = Math.sqrt(pad.res.sumSqOut + pad.res.sumSqGru);
+                            const nOK = Math.abs(nP - normWhole) <= 1e-4 * Math.max(normWhole, 1e-12);
+                            if (pad.res.chunks < 2 || !parts.every(x => x.pass) || !nOK) {
+                                ctx.chunkOpts.paddingPolicy = "off";
+                                ctx.chunkOpts.chunkOverheadRows = undefined;
+                                console.log("Padding-aware sub-batching switched off: " + pad.res.chunks +
+                                    " length-sorted chunks did not reproduce the unchunked gradients (worst " +
+                                    Math.max(...parts.map(x => Number(x.normalised) || 0)).toExponential(1) + ").");
+                            } else {
+                                chunkNote += "; padding-aware split (" + pad.res.chunks + " chunks) matches to " +
+                                    Math.max(...parts.map(x => Number(x.normalised) || 0)).toExponential(1);
+                            }
+                        }
+                    }
                 }
                 // (4) Engine 10 fast path: prepared batches, fused kernels, pipelined
                 // chunks. Each part must reproduce the Engine 9 results; whatever does
@@ -8129,6 +8438,8 @@
                     prep: hooks && hooks.prep, idleWork: hooks && hooks.idleWork,
                     maxChunkRows: co.maxChunkRows, maxChunkSequences: co.maxChunkSequences,
                     sortByLength: co.sortByLength, allowChunking: co.allowChunking,
+                    paddingPolicy: co.paddingPolicy, chunkOverheadRows: co.chunkOverheadRows,
+                    maxChunksPerBatch: co.maxChunksPerBatch,
                     onChunk: info => {
                         for (let k = 0; k < info.order.length; k++) {
                             const tokens = batch[info.order[k]].tokens, T = tokens.length - 1;
@@ -8556,7 +8867,9 @@
                         maxChunkRows: Number(pick("gpuChunkRows")) || 0,
                         maxChunkSequences: Number(pick("gpuChunkSequences")) || 0,
                         sortByLength: pick("gpuSortChunksByLength") !== false,
-                        allowChunking: pick("gpuChunking") !== false
+                        allowChunking: pick("gpuChunking") !== false,
+                        paddingPolicy: pick("gpuPaddingPolicy") === undefined ? "auto" : pick("gpuPaddingPolicy"),
+                        maxChunksPerBatch: Math.max(1, Math.floor(Number(pick("gpuMaxChunksPerBatch")) || 8))
                     };
                     gpuCtx.fastRequest = {
                         fused: pick("gpuFusedKernels") !== false,
@@ -8687,7 +9000,8 @@
                 : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
 
             let lastRate = learningRate;
-            const layout = this.createBatchLayout(String(pick("batchLayout", "random")), sequences, batchSize, shuffleRandom);
+            const layout = this.createBatchLayout(String(pick("batchLayout", "random")), sequences, batchSize, shuffleRandom,
+                Number(pick("batchPoolFactor", 16)));
             if (layout.kind !== "random") console.log("Batch layout: " + layout.kind + " (batches keep the same members every epoch; their order is shuffled).");
             const PREP_CACHE_BYTES = 96 * 1024 * 1024;
 
