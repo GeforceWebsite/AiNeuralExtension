@@ -1,7 +1,12 @@
 (function (Scratch) {
     "use strict";
 
-    // GEF ENGINE 8: fixes GPU GRU-weight readback (COPY_SRC) and logs Adam-state restoration.
+    // GEF ENGINE 9: chunked GPU backward. Large batches are split into
+    // GPU-sized chunks (sized from the device limits and a memory budget),
+    // gradients accumulate across chunks, and ONE Adam update is applied per
+    // batch. Buffers are pooled and reused; memory/chunk diagnostics and
+    // specific fallback reasons are reported. (Engine 8: GPU GRU-weight
+    // readback fix and Adam-state logging.)
 
     // =====================================================================
     // COMBINED BUILD: My AI (CPU engine) + MyAIGPU (WebGPU) in ONE extension.
@@ -978,10 +983,153 @@
                 pass: bad === 0 && Number.isFinite(maxAbs) && normalised <= limit};
         }
 
+
+    // ------------------------------------------------------------------
+    // Errors, buffer pool and memory planning (Engine 9)
+    // ------------------------------------------------------------------
+
+    // A GPU problem with a machine-readable reason. `code` is one of:
+    //   batch-too-large, sequence-too-long, out-of-memory, device-lost,
+    //   buffer-limit, shader-compile, non-finite, validation, unknown
+        class GpuFailure extends Error {
+            constructor(code, message, hint) {
+                super(message);
+                this.name = "GpuFailure";
+                this.code = code;
+                this.hint = hint || "";
+            }
+        }
+
+        // Turns any error thrown by the GPU path into {code, message, hint}.
+        function classifyGpuError(error) {
+            if (error instanceof GpuFailure) return {code: error.code, message: error.message, hint: error.hint};
+            const message = String(error && error.message ? error.message : error).split("\n")[0];
+            const m = message.toLowerCase();
+            let code = "unknown", hint = "";
+            if (/out of memory|oom|allocation|failed to allocate|createbuffer/.test(m)) {
+                code = "out-of-memory";
+                hint = "Lower gpuMemoryBudgetMB or the training batch size.";
+            } else if (/device.*(lost|destroyed)|lost.*device|context lost/.test(m)) {
+                code = "device-lost";
+                hint = "The browser reset the GPU; weights since the last sync are lost.";
+            } else if (/exceeds?.*(limit|size)|binding size|maxstoragebuffer|buffer limit|too large/.test(m)) {
+                code = "buffer-limit";
+                hint = "A buffer exceeds this device's limits; reduce the hidden size or vocabulary.";
+            } else if (/wgsl|shader|compile/.test(m)) {
+                code = "shader-compile";
+                hint = "This browser's WebGPU rejected a kernel.";
+            } else if (/non-?finite|nan|infinity|invalid output|invalid loss/.test(m)) {
+                code = "non-finite";
+                hint = "The GPU produced NaN or Infinity (try a lower learning rate).";
+            } else if (/validation|invalid|binding|usage/.test(m)) {
+                code = "validation";
+                hint = "WebGPU reported a validation error.";
+            }
+            return {code, message, hint};
+        }
+
+        // Named, reusable GPU buffers. acquire() hands back the existing buffer
+        // when it is big enough and only allocates when it has to grow (geometric
+        // growth, capped). Replaced buffers wait in a graveyard until the caller
+        // knows the GPU is finished with them (flushGraveyard).
+        class GpuBufferPool {
+            constructor(device) {
+                this.device = device;
+                this.entries = new Map();
+                this.graveyard = [];
+                this.version = 0;
+                this.counters = {allocations: 0, reuses: 0, growths: 0, bytesAllocatedTotal: 0};
+            }
+
+            acquire(name, bytes, usage, capBytes) {
+                bytes = Math.max(16, Math.ceil(bytes / 4) * 4);
+                const e = this.entries.get(name);
+                if (e && e.capacity >= bytes) {
+                    this.counters.reuses++;
+                    return {buffer: e.buffer, grew: false};
+                }
+                let target = bytes;
+                if (e) target = Math.max(bytes, Math.ceil(e.capacity * 1.5 / 4) * 4);
+                if (capBytes) target = Math.min(target, Math.max(bytes, Math.ceil(capBytes / 4) * 4));
+                const buffer = this.device.createBuffer({size: target, usage, label: name});
+                this.counters.allocations++;
+                this.counters.bytesAllocatedTotal += target;
+                if (e) {
+                    this.counters.growths++;
+                    this.graveyard.push(e.buffer);
+                }
+                this.entries.set(name, {buffer, capacity: target, usage});
+                this.version++;
+                return {buffer, grew: true};
+            }
+
+            flushGraveyard() {
+                for (const b of this.graveyard) { try { b.destroy(); } catch (e) { /* ignore */ } }
+                this.graveyard.length = 0;
+            }
+
+            liveBytes() {
+                let n = 0;
+                for (const e of this.entries.values()) n += e.capacity;
+                return n;
+            }
+
+            report() {
+                const buffers = [];
+                for (const [name, e] of this.entries) buffers.push({name, bytes: e.capacity});
+                return {...this.counters, version: this.version, liveBytes: this.liveBytes(), buffers};
+            }
+
+            destroyAll() {
+                this.flushGraveyard();
+                for (const e of this.entries.values()) { try { e.buffer.destroy(); } catch (x) { /* ignore */ } }
+                this.entries.clear();
+            }
+        }
+
+        const MB = 1024 * 1024;
+
     // ------------------------------------------------------------------
     // The GPU engine
     // ------------------------------------------------------------------
         class MyAIGPU {
+
+            // Memory plan for one model on one device. o: {V, H, E, maxPositions,
+            // maxBind (bytes), budgetBytes}. rowCap = how many (sequence x time step)
+            // rows one GPU chunk can hold: limited by the biggest single buffer
+            // (the 5-plane forward cache) and by the memory budget. Pure arithmetic,
+            // so it can also be used before a GPU exists.
+            static planMemory(o) {
+                const V = o.V, H = o.H, E = o.E, P = Math.max(1, o.maxPositions || 4096);
+                const maxBind = o.maxBind || 128 * MB;
+                const budget = o.budgetBytes || 256 * MB;
+                const gwLen = V * E + 3 * (H * E + H * H + H), D = gwLen - V * E;
+                const fixedFloats = 4 * V * H + 4 * V + P * V + 2 * P * H + 4 * P +
+                    gwLen + 3 * D + (P * H + P + 1) + 2 * P;
+                const fixedBytes = fixedFloats * 4;
+                const floatsPerRow = 9 * H + 2 * E + 3;        // cache 5H, gates 3H, dh H, dEmb E, loss, staging E+1, token
+                const bytesPerRow = floatsPerRow * 4;
+                const bindRows = Math.floor(maxBind / (4 * Math.max(5 * H, E, 1)));
+                const budgetRows = Math.floor(Math.max(budget - fixedBytes, 16 * MB) / bytesPerRow);
+                const rowCap = Math.max(1, Math.min(bindRows, budgetRows, 1 << 20));
+                const seqCap = Math.min(4096, 65535);
+                return {V, H, E, maxPositions: P, maxBindBytes: maxBind, budgetBytes: budget,
+                    fixedBytes, bytesPerRow, bindRows, budgetRows, rowCap, seqCap,
+                    rowCapBytes: rowCap * bytesPerRow};
+            }
+
+            // How a batch of `batchSize` sequences, each up to `maxLen` tokens
+            // (worst case), would be split into chunks with this plan.
+            static chunkEstimate(plan, batchSize, maxLen) {
+                const T = Math.max(1, maxLen);
+                const perChunk = Math.max(1, Math.min(plan.seqCap, Math.floor(plan.rowCap / T)));
+                const chunks = Math.ceil(batchSize / perChunk);
+                const rowsPerChunk = Math.min(batchSize, perChunk) * T;
+                return {sequencesPerChunk: perChunk, chunks, rowsPerChunk,
+                    estimatedChunkMB: +((rowsPerChunk * plan.bytesPerRow) / MB).toFixed(1),
+                    fits: T <= plan.rowCap};
+            }
+
             // Reports what this JavaScript environment can do. Run it from inside
             // the real extension runtime (not DevTools) to see what you actually get.
             static async probeRuntime() {
@@ -1061,7 +1209,18 @@
                 }
                 const adapter = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
                 if (!adapter) throw new Error("No WebGPU adapter available.");
-                const device = await adapter.requestDevice();
+                // Ask for bigger storage buffers than the 128 MiB default when the
+                // adapter offers them (more rows per chunk); plain request if refused.
+                let device = null;
+                try {
+                    const al = adapter.limits || {};
+                    const want = 512 * MB;
+                    const required = {};
+                    if (al.maxStorageBufferBindingSize > 128 * MB) required.maxStorageBufferBindingSize = Math.min(al.maxStorageBufferBindingSize, want);
+                    if (al.maxBufferSize > 256 * MB) required.maxBufferSize = Math.min(al.maxBufferSize, want);
+                    if (Object.keys(required).length) device = await adapter.requestDevice({requiredLimits: required});
+                } catch (e) { device = null; }
+                if (!device) device = await adapter.requestDevice();
                 const self = new MyAIGPU(device, adapter, opts);
                 await self._init();
                 return self;
@@ -1082,6 +1241,15 @@
                 }
                 if (maxP < 1) throw new Error("Vocabulary too large for one logits row on this device.");
                 this.maxPositions = maxP;
+                this.budgetBytes = Math.max(32, Number.isFinite(opts.memoryBudgetMB) ? opts.memoryBudgetMB : 256) * MB;
+                this.maxBind = maxBind;
+                this.pool = new GpuBufferPool(device);
+                this.deviceLost = null;
+                this.stats = {batches: 0, chunks: 0, rows: 0, realTokens: 0, maxChunksInBatch: 0, chunkMs: 0};
+                this.lastBatch = null;
+                if (device.lost && device.lost.then) {
+                    device.lost.then(info => { this.deviceLost = info || {reason: "unknown"}; });
+                }
                 this.errors = [];
                 device.addEventListener && device.addEventListener("uncapturederror", e => {
                     this.errors.push(String(e.error && e.error.message || e.error));
@@ -1188,15 +1356,26 @@
             }
 
             async _readBuffer(buffer, bytes) {
-                const tmp = this.device.createBuffer({size: Math.ceil(bytes / 4) * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
-                const enc = this.device.createCommandEncoder();
-                enc.copyBufferToBuffer(buffer, 0, tmp, 0, Math.ceil(bytes / 4) * 4);
-                this.device.queue.submit([enc.finish()]);
-                await tmp.mapAsync(GPUMapMode.READ);
-                const out = new Float32Array(tmp.getMappedRange().slice(0, bytes));
-                tmp.unmap();
-                tmp.destroy();
-                return out;
+                const size = Math.ceil(bytes / 4) * 4;
+                const usage = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
+                // One pooled read-back buffer is reused; if two reads ever overlap
+                // the second one falls back to a temporary buffer.
+                const pooled = !this._readBusy;
+                this._readBusy = true;
+                const tmp = pooled ? this.pool.acquire("readback", size, usage).buffer
+                    : this.device.createBuffer({size, usage});
+                try {
+                    const enc = this.device.createCommandEncoder();
+                    enc.copyBufferToBuffer(buffer, 0, tmp, 0, size);
+                    this.device.queue.submit([enc.finish()]);
+                    await tmp.mapAsync(GPUMapMode.READ, 0, size);
+                    const out = new Float32Array(tmp.getMappedRange(0, size).slice(0, bytes));
+                    tmp.unmap();
+                    return out;
+                } finally {
+                    if (pooled) { this._readBusy = false; this.pool.flushGraveyard(); }
+                    else tmp.destroy();
+                }
             }
 
             // Accumulated gradient SUMS since the last clearGradients().
@@ -1418,22 +1597,18 @@
 
             async _buildGru(E) {
                 const d = this.device, V = this.V, H = this.H, P = this.maxPositions;
-                if (H > 256) throw new Error("GPU forward supports hidden sizes up to 256.");
-                const lim = d.limits;
-                const maxBind = Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize);
+                if (H > 256) throw new GpuFailure("buffer-limit", "GPU forward supports hidden sizes up to 256.");
                 const gwLen = V * E + 3 * (H * E + H * H + H);
-                if (gwLen * 4 > maxBind) throw new Error("GRU weights exceed the device buffer limit.");
-                const cacheBytes = Math.min(maxBind, 64 * 1024 * 1024);
+                if (gwLen * 4 > this.maxBind) throw new GpuFailure("buffer-limit", "GRU weights exceed the device buffer limit.");
                 this.E = E;
                 this.gwLen = gwLen;
-                this.maxSeqs = 512;
-                this.maxCacheRows = Math.floor(cacheBytes / (5 * H * 4));
+                this.plan = MyAIGPU.planMemory({V, H, E, maxPositions: P, maxBind: this.maxBind, budgetBytes: this.budgetBytes});
+                this.rowCap = this.plan.rowCap;
+                this.seqCap = this.plan.seqCap;
                 const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
                 const mk = (size, usage, label) => d.createBuffer({size: Math.max(16, Math.ceil(size / 4) * 4), usage, label});
                 const b = this.b;
                 b.gw = mk(gwLen * 4, S | CD | CS, "gruWeights");
-                b.seq = mk((this.maxSeqs + this.maxCacheRows) * 4, S | CD, "gruSeq");
-                b.cache = mk(this.maxCacheRows * 5 * H * 4, S | CD | CS, "gruCache");
                 b.idx = mk(P * 4, S | CD, "gatherIdx");
                 b.uniGP = mk(64, GPUBufferUsage.UNIFORM | CD, "gruParams");
                 b.uniGG = mk(16, GPUBufferUsage.UNIFORM | CD, "gatherParams");
@@ -1443,13 +1618,54 @@
                 };
                 this.pipes.fwd = await pipe("fwd", WGSL.fwd);
                 this.pipes.gather = await pipe("gather", WGSL.gather);
+                // Row-sized buffers (sequence tokens, forward cache) start small
+                // and grow on demand inside the plan's row cap.
+                this._ensureRows(Math.min(1024, this.rowCap), 64, false);
+                this.gruReady = true;
+            }
+
+            // ---- row-sized buffers: pooled, grown on demand, never beyond rowCap ----
+            // rows = sequences x longest sequence of one chunk; seqs = sequences.
+            _ensureRows(rows, seqs, withBackward) {
+                const H = this.H, E = this.E;
+                const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
+                rows = Math.max(1, Math.min(rows, this.rowCap));
+                seqs = Math.max(1, Math.min(seqs, this.seqCap));
+                const cap = this.rowCap;
+                let grew = false;
+                const want = (name, bytes, usage, capBytes) => {
+                    const r = this.pool.acquire(name, bytes, usage, capBytes);
+                    this.b[name] = r.buffer;
+                    if (r.grew) grew = true;
+                };
+                want("seq", (seqs + rows) * 4, S | CD, (this.seqCap + cap) * 4);
+                want("cache", rows * 5 * H * 4, S | CD | CS, cap * 5 * H * 4);
+                if (withBackward) {
+                    want("ga", rows * 3 * H * 4, S | CD | CS, cap * 3 * H * 4);
+                    want("dhFull", rows * H * 4, S | CD | CS, cap * H * 4);
+                    want("dEmb", rows * E * 4, S | CD | CS, cap * E * 4);
+                    want("lossAll", rows * 4, S | CD | CS, cap * 4);
+                    want("stagingT", (rows * (E + 1) + 4) * 4, GPUBufferUsage.MAP_READ | CD, (cap * (E + 1) + 4) * 4);
+                }
+                if (grew) this._makeRowGroups();
+            }
+
+            // Bind groups that reference row-sized buffers (rebuilt after growth).
+            _makeRowGroups() {
+                const d = this.device, b = this.b;
                 const bg = (pipeline, buffers) => d.createBindGroup({
                     layout: pipeline.getBindGroupLayout(0),
                     entries: buffers.map((buffer, i) => ({binding: i, resource: {buffer}}))
                 });
                 this.groups.fwd = bg(this.pipes.fwd, [b.uniGP, b.seq, b.gw, b.cache]);
                 this.groups.gather = bg(this.pipes.gather, [b.uniGG, b.idx, b.cache, b.hid]);
-                this.gruReady = true;
+                if (this.bwdReady && b.ga) {
+                    this.groups.scatter = bg(this.pipes.scatter, [b.uniGG, b.idx, b.dH, b.dhFull]);
+                    this.groups.bwd = bg(this.pipes.bwd, [b.uniGB, b.seq, b.gw, b.cache, b.dhFull, b.ga, b.dEmb]);
+                    this.groups.wgradR = bg(this.pipes.wgrad, [b.uniWR, b.ga, b.cache, b.seq, b.gw, b.gg]);
+                    this.groups.wgradI = bg(this.pipes.wgrad, [b.uniWI, b.ga, b.cache, b.seq, b.gw, b.gg]);
+                    this.groups.bias = bg(this.pipes.bias, [b.uniBS, b.ga, b.gg]);
+                }
             }
 
             // f: flat model {V, E, H, emb, uW, uR, uB, rW, rR, rB, cW, cR, cB}.
@@ -1469,10 +1685,16 @@
             runForward(seqs) {
                 if (!this.gruReady) throw new Error("Call uploadGruWeights() first.");
                 const B = seqs.length, H = this.H, E = this.E, V = this.V;
-                if (B < 1 || B > this.maxSeqs) throw new Error("Batch of " + B + " sequences is outside 1.." + this.maxSeqs + ".");
+                if (B < 1 || B > this.seqCap) throw new GpuFailure("batch-too-large", "Batch of " + B + " sequences is outside 1.." + this.seqCap + ".");
                 let maxT = 0;
                 for (const s of seqs) maxT = Math.max(maxT, s.tokens.length - 1);
-                if (maxT < 1 || B * maxT > this.maxCacheRows) throw new Error("Batch is too large for the GPU forward cache.");
+                if (maxT < 1 || B * maxT > this.rowCap) {
+                    throw new GpuFailure("batch-too-large",
+                        "Batch is too large for the GPU forward cache (" + B + " sequences x " + maxT + " steps = " +
+                        (B * maxT) + " rows, this GPU plan holds " + this.rowCap + ").",
+                        "Training splits large batches into chunks automatically; evaluation groups are split too.");
+                }
+                this._ensureRows(B * maxT, B, false);
                 const arr = new Uint32Array(B + B * maxT);
                 for (let i = 0; i < B; i++) {
                     const T = seqs[i].tokens.length - 1;
@@ -1542,7 +1764,7 @@
                     while (j < seqs.length) {
                         const cnt = countOf(seqs[j]);
                         const nmax = Math.max(maxT, seqs[j].tokens.length - 1);
-                        if (j > i && (rows + cnt > P || (j - i + 1) > this.maxSeqs || (j - i + 1) * nmax > this.maxCacheRows)) break;
+                        if (j > i && (rows + cnt > P || (j - i + 1) > this.seqCap || (j - i + 1) * nmax > this.rowCap)) break;
                         rows += cnt;
                         maxT = nmax;
                         j++;
@@ -1628,29 +1850,18 @@
                 const d = this.device, V = this.V, H = this.H, E = this.E;
                 const lay = this._denseLayout();
                 this.lay = lay;
-                this.maxBwdRows = Math.min(this.maxCacheRows, 16384);
-                const R = this.maxBwdRows;
-                const lim = d.limits;
-                const maxBind = Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize);
-                if (3 * R * H * 4 > maxBind) this.maxBwdRows = Math.floor(maxBind / (3 * H * 4));
-                const rows = this.maxBwdRows;
                 const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
                 const mk = (size, usage, label) => d.createBuffer({size: Math.max(16, Math.ceil(size / 4) * 4), usage, label});
                 const b = this.b;
                 b.gg = mk(lay.D * 4, S | CD | CS, "gruGrad");
                 b.mG = mk(lay.D * 4, S | CD | CS, "gruAdamM");
                 b.vG = mk(lay.D * 4, S | CD | CS, "gruAdamV");
-                b.ga = mk(3 * rows * H * 4, S | CD | CS, "gateGrads");
-                b.dhFull = mk(rows * H * 4, S | CD | CS, "dhOutFull");
-                b.dEmb = mk(rows * E * 4, S | CD | CS, "dEmbRows");
-                b.lossAll = mk(rows * 4, S | CD | CS, "lossAll");
                 b.uniGB = mk(48, GPUBufferUsage.UNIFORM | CD, "bwdParams");
                 b.uniWR = mk(48, GPUBufferUsage.UNIFORM | CD, "wgradRecParams");
                 b.uniWI = mk(48, GPUBufferUsage.UNIFORM | CD, "wgradInParams");
                 b.uniBS = mk(32, GPUBufferUsage.UNIFORM | CD, "biasParams");
                 b.uniSG = mk(16, GPUBufferUsage.UNIFORM | CD, "sumsqGruParams");
                 b.uniAG = mk(48, GPUBufferUsage.UNIFORM | CD, "adamGruParams");
-                b.stagingT = mk((rows * (E + 1) + 4) * 4, GPUBufferUsage.MAP_READ | CD, "stagingTrain");
 
                 const pipe = async (name, code) => {
                     const module = await this._module(name, code);
@@ -1665,11 +1876,6 @@
                     layout: pipeline.getBindGroupLayout(0),
                     entries: buffers.map((buffer, i) => ({binding: i, resource: {buffer}}))
                 });
-                this.groups.scatter = bg(this.pipes.scatter, [b.uniGG, b.idx, b.dH, b.dhFull]);
-                this.groups.bwd = bg(this.pipes.bwd, [b.uniGB, b.seq, b.gw, b.cache, b.dhFull, b.ga, b.dEmb]);
-                this.groups.wgradR = bg(this.pipes.wgrad, [b.uniWR, b.ga, b.cache, b.seq, b.gw, b.gg]);
-                this.groups.wgradI = bg(this.pipes.wgrad, [b.uniWI, b.ga, b.cache, b.seq, b.gw, b.gg]);
-                this.groups.bias = bg(this.pipes.bias, [b.uniBS, b.ga, b.gg]);
                 this.groups.sumsqr = bg(this.pipes.sumsqr, [b.uniSG, b.gg, b.sumsq]);
                 this.groups.adamG = bg(this.pipes.adam, [b.uniAG, b.gw, b.gg, b.mG, b.vG]);
                 {
@@ -1678,6 +1884,8 @@
                     d.queue.submit([enc.finish()]);
                 }
                 this.bwdReady = true;
+                // Backward row buffers (gate gradients, dh, embedding rows, staging).
+                this._ensureRows(Math.min(1024, this.rowCap), 64, true);
             }
 
             // adam: the training state's Adam object (m / v keyed by parameter
@@ -1750,28 +1958,84 @@
                 };
             }
 
-            // The whole training mini-batch on the GPU: GRU forward, output layer,
-            // truncated BPTT, all GRU weight gradients, the gradient sums of
-            // squares. NOTHING is applied: gradients stay in gO/gOB/gg until the
-            // optimizer step. Only the loss per scored row, two scalars and the
-            // per-position embedding gradients come back.
-            // seqs: [{tokens, targetMask}]; opts: {bptt, debug}
-            async trainBatchFull(seqs, opts) {
-                if (!this.weightsLoaded) throw new Error("Call uploadOutputWeights() first.");
-                if (!this.gruReady) throw new Error("Call uploadGruWeights() first.");
-                await this._ensureBackward();
+            // ---------------- chunked GPU training batch ----------------
+            // Splits a batch into chunks that fit the GPU (rows = sequences x longest
+            // sequence in the chunk, capped by the memory plan and optional
+            // opts.maxChunkRows / maxChunkSequences). By default the sequences are
+            // ordered longest-first so chunks hold similar lengths and carry little
+            // padding; opts.sortByLength === false keeps the given order.
+            // The summed gradients do not depend on how the batch is split.
+            planChunks(seqs, opts) {
+                const o = opts || {};
+                const B = seqs.length;
+                const lens = new Array(B);
+                let real = 0;
+                for (let i = 0; i < B; i++) { lens[i] = seqs[i].tokens.length - 1; real += lens[i]; }
+                let seqLimit = this.seqCap, rowLimit = this.rowCap;
+                if (o.maxChunkSequences > 0) seqLimit = Math.min(seqLimit, Math.floor(o.maxChunkSequences));
+                if (o.maxChunkRows > 0) rowLimit = Math.min(rowLimit, Math.floor(o.maxChunkRows));
+                for (let i = 0; i < B; i++) {
+                    if (lens[i] < 1) throw new GpuFailure("validation", "Sequence " + i + " has no input steps.");
+                    if (lens[i] > rowLimit) {
+                        throw new GpuFailure("sequence-too-long",
+                            "A sequence of " + lens[i] + " steps does not fit one GPU chunk (" + rowLimit + " rows).",
+                            "Raise gpuMemoryBudgetMB or shorten the sequence.");
+                    }
+                }
+                const order = new Array(B);
+                for (let i = 0; i < B; i++) order[i] = i;
+                if (o.sortByLength !== false) order.sort((a, c) => (lens[c] - lens[a]) || (a - c));
+
+                const chunks = [];
+                let cur = null;
+                for (const i of order) {
+                    const T = lens[i];
+                    if (cur) {
+                        const maxT = Math.max(cur.maxT, T);
+                        if (cur.order.length + 1 <= seqLimit && (cur.order.length + 1) * maxT <= rowLimit) {
+                            cur.order.push(i);
+                            cur.maxT = maxT;
+                            continue;
+                        }
+                        chunks.push(cur);
+                    }
+                    cur = {order: [i], maxT: T};
+                }
+                chunks.push(cur);
+
+                if (o.allowChunking === false && chunks.length > 1) {
+                    throw new GpuFailure("batch-too-large",
+                        "The batch needs " + chunks.length + " GPU chunks but chunking is switched off.",
+                        "Set gpuChunking back to true.");
+                }
+
+                let maxRows = 1, maxSeqs = 1, rows = 0;
+                for (const c of chunks) {
+                    c.sequences = c.order.length;
+                    c.rows = c.sequences * c.maxT;
+                    maxRows = Math.max(maxRows, c.rows);
+                    maxSeqs = Math.max(maxSeqs, c.sequences);
+                    rows += c.rows;
+                }
+                return {chunks, maxRows, maxSeqs, rows, realTokens: real,
+                    paddingRatio: rows > 0 ? 1 - real / rows : 0};
+            }
+
+            // One chunk through forward, output layer, BPTT and the weight-gradient
+            // kernels. Gradients are ADDED to gO / gOB / gg (nothing is applied).
+            // `last` also computes the two gradient sums of squares: they describe
+            // the accumulated gradient, so they are only needed after the last chunk.
+            async _runChunk(seqs, last, opts) {
                 const V = this.V, H = this.H, E = this.E, d = this.device, b = this.b, P = this.maxPositions;
                 const B = seqs.length, lay = this.lay;
                 const bptt = Math.max(1, Math.floor((opts && opts.bptt) || 1));
 
-                let maxT = 0, M = 0;
+                let M = 0;
                 for (const s of seqs) {
                     const T = s.tokens.length - 1;
-                    if (T > maxT) maxT = T;
                     for (let t = 0; t < T; t++) if (!s.targetMask || s.targetMask[t] === 1) M++;
                 }
-                if (B * maxT > this.maxBwdRows) throw new Error("Batch is too large for the GPU backward buffers.");
-                if (M < 1) throw new Error("The batch has no scored positions.");
+                if (M < 1) throw new GpuFailure("validation", "A chunk has no scored positions.");
 
                 const dims = this.runForward(seqs);              // submitted, not awaited
                 const SR = dims.B * dims.maxT, S = dims.S;
@@ -1787,7 +2051,7 @@
                     }
                 }
 
-                // Per-batch buffers that kernels only partly write start at zero.
+                // Per-chunk buffers that kernels only partly write start at zero.
                 {
                     const enc = d.createCommandEncoder();
                     enc.clearBuffer(b.ga, 0, 3 * S * 4);
@@ -1804,7 +2068,7 @@
                     pass.end();
                 };
 
-                // Output layer (loss, dH, output gradients), chunked by P rows.
+                // Output layer (loss, dH, output gradients), sub-chunked by P rows.
                 for (let start = 0; start < M; start += P) {
                     const m = Math.min(P, M - start);
                     d.queue.writeBuffer(b.idx, 0, idx.subarray(start, start + m));
@@ -1823,7 +2087,6 @@
                     d.queue.submit([enc.finish()]);
                 }
 
-                // Backward, weight gradients, norms, readback: one command buffer.
                 const q = d.queue;
                 q.writeBuffer(b.uniGB, 0, new Uint32Array([dims.B, dims.maxT, E, H, bptt,
                     V * E + lay.dUW, V * E + lay.dUR, V * E + lay.dRW, V * E + lay.dRR,
@@ -1837,14 +2100,14 @@
                 q.writeBuffer(b.uni, 0, new Uint32Array([M, V, H, 0]));
 
                 const enc = d.createCommandEncoder();
-                runIn(enc, "sumsq", "sumsq", 1);                       // output-layer norm -> slot 0
+                if (last) runIn(enc, "sumsq", "sumsq", 1);                // output-layer norm -> slot 0
                 runIn(enc, "bwd", "bwd", dims.B);
                 runIn(enc, "wgrad", "wgradR", Math.ceil(H / 16), Math.ceil(H / 16), 3);
                 runIn(enc, "wgrad", "wgradI", Math.ceil(E / 16), Math.ceil(H / 16), 3);
                 runIn(enc, "bias", "bias", Math.ceil(3 * H / 64));
-                runIn(enc, "sumsqr", "sumsqr", 1);                     // GRU norm -> slot 1
+                if (last) runIn(enc, "sumsqr", "sumsqr", 1);              // GRU norm -> slot 1
                 enc.copyBufferToBuffer(b.lossAll, 0, b.stagingT, 0, M * 4);
-                enc.copyBufferToBuffer(b.sumsq, 0, b.stagingT, M * 4, 8);
+                if (last) enc.copyBufferToBuffer(b.sumsq, 0, b.stagingT, M * 4, 8);
                 enc.copyBufferToBuffer(b.dEmb, 0, b.stagingT, (M + 2) * 4, SR * E * 4);
                 q.submit([enc.finish()]);
 
@@ -1852,25 +2115,137 @@
                 await b.stagingT.mapAsync(GPUMapMode.READ, 0, readN * 4);
                 const mapped = new Float32Array(b.stagingT.getMappedRange(0, readN * 4).slice(0));
                 b.stagingT.unmap();
-                if (this.errors.length) throw new Error("WebGPU reported errors:\n" + this.errors.join("\n"));
+                this.pool.flushGraveyard();
+                if (this.errors.length) {
+                    throw new GpuFailure("validation", "WebGPU reported errors: " + this.errors.join(" | "));
+                }
+                if (this.deviceLost) {
+                    throw new GpuFailure("device-lost", "The GPU device was lost: " + (this.deviceLost.message || this.deviceLost.reason));
+                }
 
-                const res = {
+                return {
                     M, dims,
                     lossPerRow: mapped.slice(0, M),
-                    sumSqOut: mapped[M],
-                    sumSqGru: mapped[M + 1],
+                    sumSqOut: last ? mapped[M] : null,
+                    sumSqGru: last ? mapped[M + 1] : null,
                     dEmb: mapped.subarray(M + 2)
                 };
-                if (opts && opts.debug) {
+            }
+
+            // The whole training mini-batch on the GPU, split into as many chunks as
+            // the memory plan needs. Per chunk: GRU forward, output layer, truncated
+            // BPTT, all GRU weight gradients. Gradients ACCUMULATE across chunks in
+            // gO / gOB / gg; NOTHING is applied (one optimizer step per batch is the
+            // caller's job). Per-position embedding gradients are handed to
+            // opts.onChunk({order, maxT, dEmb}) as each chunk finishes (order[k] = the
+            // original index of the k-th sequence of the chunk).
+            // Returns {M, seqLoss[B] (sum of row losses per original sequence),
+            //          sumSqOut, sumSqGru, plan, chunks, single?, debug?}.
+            // seqs: [{tokens, targetMask}]; opts: {bptt, debug, maxChunkRows,
+            // maxChunkSequences, sortByLength, allowChunking, onChunk}
+            async trainBatchFull(seqs, opts) {
+                if (!this.weightsLoaded) throw new GpuFailure("validation", "Call uploadOutputWeights() first.");
+                if (!this.gruReady) throw new GpuFailure("validation", "Call uploadGruWeights() first.");
+                await this._ensureBackward();
+                const o = opts || {};
+                const V = this.V, H = this.H, E = this.E;
+                const B = seqs.length;
+                if (B < 1) throw new GpuFailure("validation", "Empty batch.");
+
+                const t0 = now();
+                const plan = this.planChunks(seqs, o);
+                this._ensureRows(plan.maxRows, plan.maxSeqs, true);
+
+                const seqLoss = new Float64Array(B);
+                let M = 0, sumSqOut = 0, sumSqGru = 0, single = null, lastDims = null;
+                const chunkInfo = [];
+
+                for (let c = 0; c < plan.chunks.length; c++) {
+                    const chunk = plan.chunks[c];
+                    const last = c === plan.chunks.length - 1;
+                    const chunkSeqs = chunk.order.map(i => seqs[i]);
+                    const tc = now();
+                    const res = await this._runChunk(chunkSeqs, last, o);
+                    lastDims = res.dims;
+
+                    let r = 0;
+                    for (let k = 0; k < chunkSeqs.length; k++) {
+                        const s = chunkSeqs[k], T = s.tokens.length - 1;
+                        let sum = 0;
+                        for (let t = 0; t < T; t++) {
+                            if (!s.targetMask || s.targetMask[t] === 1) sum += res.lossPerRow[r++];
+                        }
+                        seqLoss[chunk.order[k]] += sum;
+                    }
+                    M += res.M;
+                    if (last) { sumSqOut = res.sumSqOut; sumSqGru = res.sumSqGru; }
+                    if (plan.chunks.length === 1) single = {dEmb: res.dEmb, lossPerRow: res.lossPerRow, dims: res.dims};
+                    if (o.onChunk) o.onChunk({order: chunk.order, maxT: res.dims.maxT, dEmb: res.dEmb, sequences: chunkSeqs});
+                    chunkInfo.push({sequences: chunk.sequences, maxT: chunk.maxT, rows: chunk.rows, scored: res.M,
+                        ms: +(now() - tc).toFixed(2)});
+                }
+
+                if (!Number.isFinite(sumSqOut) || !Number.isFinite(sumSqGru)) {
+                    throw new GpuFailure("non-finite", "The GPU gradient norm is not finite (NaN or Infinity).");
+                }
+                for (let i = 0; i < B; i++) {
+                    if (!Number.isFinite(seqLoss[i])) throw new GpuFailure("non-finite", "The GPU loss is not finite (NaN or Infinity).");
+                }
+
+                const ms = now() - t0;
+                this.stats.batches++;
+                this.stats.chunks += plan.chunks.length;
+                this.stats.rows += plan.rows;
+                this.stats.realTokens += plan.realTokens;
+                this.stats.chunkMs += ms;
+                this.stats.maxChunksInBatch = Math.max(this.stats.maxChunksInBatch, plan.chunks.length);
+                this.lastBatch = {sequences: B, chunks: chunkInfo, rows: plan.rows, realTokens: plan.realTokens,
+                    paddingRatio: +plan.paddingRatio.toFixed(4), ms: +ms.toFixed(2)};
+
+                const res = {M, seqLoss, sumSqOut, sumSqGru, plan: this.lastBatch, chunks: plan.chunks.length,
+                    dims: lastDims, single};
+                if (o.debug) {
+                    const lay = this.lay, b = this.b, S = lastDims.S;
                     res.debug = {
-                        dhFull: await this._readBuffer(b.dhFull, S * 4),
-                        ga: await this._readBuffer(b.ga, 3 * S * 4),
                         gg: await this._readBuffer(b.gg, lay.D * 4),
                         gO: await this._readBuffer(b.gO, V * H * 4),
                         gOB: await this._readBuffer(b.gOB, V * 4)
                     };
+                    if (plan.chunks.length === 1) {
+                        res.debug.dhFull = await this._readBuffer(b.dhFull, S * 4);
+                        res.debug.ga = await this._readBuffer(b.ga, 3 * S * 4);
+                    }
                 }
                 return res;
+            }
+
+            // Everything about GPU memory: device limits, the plan, every allocated
+            // buffer, pool reuse counters and what the recent batches looked like.
+            memoryReport() {
+                const lim = this.device.limits || {};
+                const buffers = [];
+                let total = 0;
+                for (const [name, buf] of Object.entries(this.b)) {
+                    if (!buf || !buf.size) continue;
+                    buffers.push({name, mb: +(buf.size / MB).toFixed(3)});
+                    total += buf.size;
+                }
+                buffers.sort((a, c) => c.mb - a.mb);
+                const st = this.stats;
+                return {
+                    device: {maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize},
+                    budgetMB: +(this.budgetBytes / MB).toFixed(1),
+                    plan: this.plan ? {...this.plan} : null,
+                    rowCapacityAllocated: this.pool.entries.get("cache")
+                        ? Math.floor(this.pool.entries.get("cache").capacity / (5 * this.H * 4)) : 0,
+                    allocatedMB: +(total / MB).toFixed(2),
+                    buffers,
+                    pool: this.pool.report(),
+                    totals: {...st, avgChunksPerBatch: st.batches ? +(st.chunks / st.batches).toFixed(3) : 0,
+                        paddingRatio: st.rows ? +(1 - st.realTokens / st.rows).toFixed(4) : 0},
+                    lastBatch: this.lastBatch,
+                    deviceLost: this.deviceLost ? String(this.deviceLost.message || this.deviceLost.reason) : null
+                };
             }
 
             // Weights + Adam moments back to the CPU (Float32 arrays).
@@ -1886,7 +2261,8 @@
             destroy() {
                 if (this.destroyed) return;
                 this.destroyed = true;
-                for (const k of Object.keys(this.b)) this.b[k].destroy();
+                for (const k of Object.keys(this.b)) { try { this.b[k].destroy(); } catch (e) { /* ignore */ } }
+                this.pool.destroyAll();
                 this.staging.destroy();
                 this.stagingE.destroy();
                 this.device.destroy();
@@ -1894,7 +2270,7 @@
         }
 
         return {
-            MyAIGPU, WGSL, PAD, BOS,
+            MyAIGPU, GpuFailure, GpuBufferPool, classifyGpuError, WGSL, PAD, BOS,
             cpuOutputLayerReference, cpuGRUForward,
             packMaskedPositions, scatterDhOut, compareArrays
         };
@@ -2070,6 +2446,21 @@
                 gpuTraining: true,
                 gpuForward: true,
                 gpuBackward: true,
+                //   Chunked GPU backward (Engine 9): a batch that does not fit the
+                //   GPU buffers is split into chunks; gradients accumulate across
+                //   chunks and ONE optimizer step is applied per batch.
+                //     gpuChunking: false = Engine 8 behaviour (a batch that needs
+                //       several chunks is reported as batch-too-large)
+                //     gpuMemoryBudgetMB: GPU memory for the per-chunk buffers
+                //     gpuChunkRows / gpuChunkSequences: 0 = automatic, else an
+                //       upper limit per chunk (useful for testing)
+                //     gpuSortChunksByLength: longest sequences first, so chunks
+                //       carry little padding
+                gpuChunking: true,
+                gpuMemoryBudgetMB: 256,
+                gpuChunkRows: 0,
+                gpuChunkSequences: 0,
+                gpuSortChunksByLength: true,
                 gpuMinVocabulary: 1000
             };
 
@@ -2630,6 +3021,19 @@
                         opcode: "gpuSelfTest",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "GPU output-layer self-test"
+                    },
+                    {
+                        opcode: "gpuMemoryPlan",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "GPU memory plan: vocabulary [VOCAB] hidden [HIDDEN] embedding [EMBED] batch size [BATCH] longest sequence [LENGTH] memory budget MB [BUDGET]",
+                        arguments: {
+                            VOCAB: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1234},
+                            HIDDEN: {type: Scratch.ArgumentType.NUMBER, defaultValue: 64},
+                            EMBED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 32},
+                            BATCH: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1024},
+                            LENGTH: {type: Scratch.ArgumentType.NUMBER, defaultValue: 60},
+                            BUDGET: {type: Scratch.ArgumentType.NUMBER, defaultValue: 256}
+                        }
                     }
                 ]
             };
@@ -5726,7 +6130,10 @@
                 this.applyOptimizerStep(f, s, learningRate, 1 / s.pendingTargets);
             }
             // The GPU applied (part of) this update: its copies are the newest.
-            if (s.gpuOut && s.gpuOut.ctx) s.gpuOut.ctx.cpuStale = true;
+            if (s.gpuOut && s.gpuOut.ctx) {
+                s.gpuOut.ctx.cpuStale = true;
+                s.gpuOut.ctx.updatesSinceSync++;
+            }
             s.pendingTargets = 0;
             for (let e = 0; e < f.E; e++) f.emb[e] = 0;
             if (s.prof) s.prof.optimizer += now() - started;
@@ -6328,7 +6735,8 @@
 
             try {
                 const create = this.gpuFactory || (o => MyAIGPUKit.MyAIGPU.create(o));
-                const gpu = await create({V, H, maxPositions: 4096, log: () => {}});
+                const budgetMB = Number.isFinite(defaults.gpuMemoryBudgetMB) ? defaults.gpuMemoryBudgetMB : 256;
+                const gpu = await create({V, H, maxPositions: 4096, memoryBudgetMB: budgetMB, log: () => {}});
                 return {
                     gpu, V, H,
                     evalOK: !!wantEval, evalChecked: false,
@@ -6337,7 +6745,12 @@
                     resident: false,   // true while the GPU copy of the output weights is the newest
                     gruResident: false, // true while the GPU copy of the GRU weights is the newest
                     cpuStale: false,    // the GPU holds newer weights than the CPU arrays
-                    syncFn: null        // () => Promise: copies GPU weights back to the CPU arrays
+                    syncFn: null,       // () => Promise: copies GPU weights back to the CPU arrays
+                    abandoned: false,   // the GPU was given up entirely (device lost): the CPU finishes the run
+                    fallback: null,     // {code, message, hint, ...} when the GPU backward pass was switched off
+                    updatesSinceSync: 0,
+                    backwardUsed: false,
+                    chunkOpts: null
                 };
             } catch (error) {
                 console.log("GPU unavailable, using the CPU instead:",
@@ -6686,11 +7099,14 @@
         // GPU backward training (fused forward / output / BPTT / weight grads)
         // --------------------------------------------------
 
-        // Start-up check, run once before any update: a probe batch goes through
-        // the GPU backward pass and through the CPU backward pass (fed with the
-        // SAME output-layer gradient, so only the GRU backward is compared).
-        // Gate on: dense GRU gradients, aggregated embedding gradients and the
-        // GRU gradient norm. Nothing is applied.
+        // Start-up check, run once before any update. A probe batch goes through
+        //   (1) the GPU backward pass as ONE chunk,
+        //   (2) the same batch split into several chunks (gradients must match (1)),
+        //   (3) the CPU backward pass, fed with the SAME output-layer gradient, so
+        //       only the GRU backward is compared with (1).
+        // Compared: dense GRU gradients, output-layer gradients, aggregated
+        // embedding gradients, per-sequence losses and the gradient norm.
+        // Nothing is applied.
         async gpuBackwardGuard(f, s, sequences, clock, ctx, bpttLength) {
             const gpu = ctx.gpu;
             try {
@@ -6699,18 +7115,40 @@
                     return false;
                 }
                 const H = f.H, E = f.E;
-                const probe = sequences.slice(0, Math.min(4, sequences.length));
+                const probe = sequences.slice(0, Math.min(6, sequences.length));
                 await gpu.uploadGruWeights(f);
                 gpu.uploadOutputWeights(f.oW, f.oB);
                 await gpu._ensureBackward();
-                gpu.clearAllGradients();
-                const res = await gpu.trainBatchFull(probe, {bptt: bpttLength, debug: true});
-                gpu.clearAllGradients();
 
+                const run = async extra => {
+                    gpu.clearAllGradients();
+                    const emb = new Map();
+                    const res = await gpu.trainBatchFull(probe, {
+                        bptt: bpttLength, debug: true, sortByLength: false, ...extra,
+                        onChunk: info => {
+                            for (let k = 0; k < info.order.length; k++) {
+                                const tokens = probe[info.order[k]].tokens, T = tokens.length - 1;
+                                for (let t = 0; t < T; t++) {
+                                    if (tokens[t] === 0) continue;
+                                    let row = emb.get(tokens[t]);
+                                    if (!row) { row = new Float64Array(E); emb.set(tokens[t], row); }
+                                    const src = (k * info.maxT + t) * E;
+                                    for (let e = 0; e < E; e++) row[e] += info.dEmb[src + e];
+                                }
+                            }
+                        }
+                    });
+                    gpu.clearAllGradients();
+                    return {res, emb};
+                };
+
+                const whole = await run({});
+                const maxT = whole.res.dims.maxT;
+
+                // (3) CPU reference
                 let maxSteps = 1;
                 for (const q of probe) maxSteps = Math.max(maxSteps, q.tokens.length - 1);
                 const st = this.createTrainingState(f, maxSteps, {optimizer: "adam"});
-                const maxT = res.dims.maxT;
                 for (let i = 0; i < probe.length; i++) {
                     const tokens = probe[i].tokens, T = tokens.length - 1;
                     const ws = this.createStepBuffers(H, maxSteps);
@@ -6718,7 +7156,7 @@
                     st.dhOut.fill(0);
                     for (let t = 0; t < T; t++) {
                         const src = (i * maxT + t) * H;
-                        for (let h = 0; h < H; h++) st.dhOut[t * H + h] = res.debug.dhFull[src + h];
+                        for (let h = 0; h < H; h++) st.dhOut[t * H + h] = whole.res.debug.dhFull[src + h];
                     }
                     await this.runGenerator(this.backwardPhaseGen(f, tokens, bpttLength, st, clock, ws), clock);
                 }
@@ -6735,86 +7173,133 @@
                     o += g.length;
                     for (let i = 0; i < g.length; i++) sq += g[i] * g[i];
                 }
-                const eDense = MyAIGPUKit.compareArrays("GRU gradients", res.debug.gg, ref, 2e-3);
+                const eDense = MyAIGPUKit.compareArrays("GRU gradients", whole.res.debug.gg, ref, 2e-3);
 
-                const agg = new Map();
-                for (let i = 0; i < probe.length; i++) {
-                    const tokens = probe[i].tokens, T = tokens.length - 1;
-                    for (let t = 0; t < T; t++) {
-                        if (tokens[t] === 0) continue;
-                        let row = agg.get(tokens[t]);
-                        if (!row) { row = new Float64Array(E); agg.set(tokens[t], row); }
-                        const src = (i * maxT + t) * E;
-                        for (let e = 0; e < E; e++) row[e] += res.dEmb[src + e];
-                    }
-                }
-                const gotE = [], refE = [];
-                let rowsMatch = agg.size === st.touchedList.length;
-                for (const tok of st.touchedList) {
-                    const row = agg.get(tok);
-                    if (!row) { rowsMatch = false; continue; }
-                    for (let e = 0; e < E; e++) { gotE.push(row[e]); refE.push(st.gEmb[tok * E + e]); }
-                }
-                const eEmb = MyAIGPUKit.compareArrays("embedding gradients", gotE, refE, 2e-3);
-                const sqOK = Number.isFinite(res.sumSqGru) &&
-                    Math.abs(res.sumSqGru - sq) <= 2e-3 * Math.max(sq, 1e-12);
+                const flat = map => {
+                    const keys = Array.from(map.keys()).sort((a, b) => a - b);
+                    const vals = [];
+                    for (const k of keys) for (const v of map.get(k)) vals.push(v);
+                    return {keys, vals};
+                };
+                const wholeEmb = flat(whole.emb);
+                const refKeys = st.touchedList.slice().sort((a, b) => a - b);
+                const refEmb = [];
+                for (const tok of refKeys) for (let e = 0; e < E; e++) refEmb.push(st.gEmb[tok * E + e]);
+                const rowsMatch = wholeEmb.keys.join() === refKeys.join();
+                const eEmb = rowsMatch ? MyAIGPUKit.compareArrays("embedding gradients", wholeEmb.vals, refEmb, 2e-3) : {pass: false, normalised: "row sets differ"};
+                const sqOK = Number.isFinite(whole.res.sumSqGru) &&
+                    Math.abs(whole.res.sumSqGru - sq) <= 2e-3 * Math.max(sq, 1e-12);
 
                 if (!(eDense.pass && eEmb.pass && rowsMatch && sqOK)) {
                     console.log("GPU backward self-check FAILED (GRU gradients " + eDense.normalised +
-                        ", embedding gradients " + eEmb.normalised + ", rows " + rowsMatch +
-                        ", norm " + res.sumSqGru + " vs " + sq + "). Using the CPU backward pass instead.");
+                        ", embedding gradients " + eEmb.normalised + ", norm " + whole.res.sumSqGru + " vs " + sq +
+                        "). Using the CPU backward pass instead.");
                     return false;
                 }
+
+                // (2) chunked == unchunked
+                let chunkNote = "single probe sequence, chunking not exercised";
+                if (probe.length >= 2) {
+                    const split = await run({maxChunkSequences: Math.max(1, Math.floor(probe.length / 3))});
+                    const sEmb = flat(split.emb);
+                    const eC1 = MyAIGPUKit.compareArrays("chunked GRU gradients", split.res.debug.gg, whole.res.debug.gg, 1e-4);
+                    const eC2 = MyAIGPUKit.compareArrays("chunked output gradients", split.res.debug.gO, whole.res.debug.gO, 1e-4);
+                    const eC3 = sEmb.keys.join() === wholeEmb.keys.join()
+                        ? MyAIGPUKit.compareArrays("chunked embedding gradients", sEmb.vals, wholeEmb.vals, 1e-4)
+                        : {pass: false, normalised: "row sets differ"};
+                    const eC4 = MyAIGPUKit.compareArrays("chunked losses", split.res.seqLoss, whole.res.seqLoss, 1e-4);
+                    const normWhole = Math.sqrt(whole.res.sumSqOut + whole.res.sumSqGru);
+                    const normSplit = Math.sqrt(split.res.sumSqOut + split.res.sumSqGru);
+                    const normOK = Math.abs(normSplit - normWhole) <= 1e-4 * Math.max(normWhole, 1e-12);
+                    if (split.res.chunks < 2 || !(eC1.pass && eC2.pass && eC3.pass && eC4.pass && normOK)) {
+                        console.log("GPU backward chunk check FAILED (" + split.res.chunks + " chunks; GRU " + eC1.normalised +
+                            ", output " + eC2.normalised + ", embeddings " + eC3.normalised + ", loss " + eC4.normalised +
+                            "). Chunked gradients must equal unchunked gradients; using the CPU backward pass instead.");
+                        return false;
+                    }
+                    chunkNote = "chunked (" + split.res.chunks + " chunks) matches unchunked to " +
+                        Math.max(eC1.normalised, eC2.normalised).toExponential(1);
+                }
+                console.log("GPU backward self-check passed: GPU vs CPU " + eDense.normalised.toExponential(1) +
+                    " (GRU gradients); " + chunkNote + ".");
                 return true;
             } catch (error) {
                 try { gpu.clearAllGradients(); } catch (e) { /* ignore */ }
-                console.log("GPU backward failed its start-up check, using the CPU backward pass instead:",
-                    error && error.message ? String(error.message).split("\n")[0] : error);
+                const info = MyAIGPUKit.classifyGpuError(error);
+                console.log("GPU backward unavailable (" + info.code + "): " + info.message +
+                    (info.hint ? " " + info.hint : "") + " Using the CPU backward pass instead.");
                 return false;
             }
         }
 
-        // One mini-batch entirely on the GPU. The embedding gradients (one row per
-        // input position) are added into gEmb here, by token, so repeated ids are
-        // aggregated before the norm; the caller then calls flushBatch().
+        // One mini-batch entirely on the GPU, split into as many chunks as the GPU
+        // needs. Per-position embedding gradients are added into gEmb as each chunk
+        // finishes, by token, so repeated ids are aggregated before the norm; the
+        // caller then calls flushBatch(), which applies ONE optimizer step for the
+        // whole batch. If anything fails, the partial embedding sums are discarded
+        // before the error is passed on.
         // Returns the sum over the batch of each sequence's mean loss.
         async trainBatchGPUFull(f, batch, bpttLength, s, clock, ctx) {
             const E = f.E;
             const prof = s.prof;
+            const gEmb = s.gEmb;
             const t0 = prof ? now() : 0, y0 = clock ? clock.yielded : 0;
-            const res = await ctx.gpu.trainBatchFull(batch, {bptt: bpttLength});
+            const co = ctx.chunkOpts || {};
+
+            let res;
+            try {
+                res = await ctx.gpu.trainBatchFull(batch, {
+                    bptt: bpttLength,
+                    maxChunkRows: co.maxChunkRows, maxChunkSequences: co.maxChunkSequences,
+                    sortByLength: co.sortByLength, allowChunking: co.allowChunking,
+                    onChunk: info => {
+                        for (let k = 0; k < info.order.length; k++) {
+                            const tokens = batch[info.order[k]].tokens, T = tokens.length - 1;
+                            for (let t = 0; t < T; t++) {
+                                const tok = tokens[t];
+                                if (tok === 0) continue;
+                                if (!s.touched[tok]) {
+                                    s.touched[tok] = 1;
+                                    s.touchedList.push(tok);
+                                }
+                                const src = (k * info.maxT + t) * E, dst = tok * E;
+                                for (let e = 0; e < E; e++) gEmb[dst + e] += info.dEmb[src + e];
+                            }
+                        }
+                    }
+                });
+            } catch (error) {
+                for (const tok of s.touchedList) {
+                    gEmb.fill(0, tok * E, tok * E + E);
+                    s.touched[tok] = 0;
+                }
+                s.touchedList.length = 0;
+                throw error;
+            }
             if (prof) prof.gpuFused += (now() - t0) - (clock ? clock.yielded - y0 : 0);
 
-            const maxT = res.dims.maxT;
-            const gEmb = s.gEmb;
-            let r = 0, batchLoss = 0, total = 0;
+            // Chunking report: the first batch, and whenever a batch needs more chunks than before.
+            if (res.chunks > (ctx.maxChunksSeen || 0)) {
+                ctx.maxChunksSeen = res.chunks;
+                const lb = res.plan;
+                console.log("GPU backward: a batch of " + batch.length + " sequences ran as " + res.chunks +
+                    " chunk(s) (" + lb.rows + " rows, " + (100 * lb.paddingRatio).toFixed(1) + "% padding, " +
+                    lb.ms + " ms); gradients are accumulated across chunks and applied in one optimizer step.");
+            }
 
+            let batchLoss = 0, total = 0;
             for (let i = 0; i < batch.length; i++) {
-                const seq = batch[i], tokens = seq.tokens, mask = seq.targetMask;
-                const T = tokens.length - 1;
-                let seqLoss = 0;
-
-                for (let t = 0; t < T; t++) {
-                    if (mask[t] === 1) seqLoss += res.lossPerRow[r++];
-                    const tok = tokens[t];
-                    if (tok === 0) continue;
-                    if (!s.touched[tok]) {
-                        s.touched[tok] = 1;
-                        s.touchedList.push(tok);
-                    }
-                    const src = (i * maxT + t) * E, dst = tok * E;
-                    for (let e = 0; e < E; e++) gEmb[dst + e] += res.dEmb[src + e];
-                }
-
-                batchLoss += seqLoss / seq.targetCount;
+                const seq = batch[i];
+                batchLoss += res.seqLoss[i] / seq.targetCount;
                 total += seq.targetCount;
                 if (prof) {
                     prof.sequences++;
-                    prof.positions += T;
+                    prof.positions += seq.tokens.length - 1;
                     prof.targets += seq.targetCount;
                 }
             }
 
+            ctx.backwardUsed = true;
             s.pendingTargets += total;
             s.gpuFull = {gpu: ctx.gpu, sumSqOut: res.sumSqOut, sumSqGru: res.sumSqGru};
             return batchLoss;
@@ -6880,34 +7365,90 @@
             return norm;
         }
 
-        // Leaves GPU backward mode (after an error): brings the newest weights
-        // and Adam moments back to the CPU and clears any half-built gradients.
-        async gpuDemoteBackward(f, s, ctx) {
-            try {
-                await this.syncGpuToCpu(f, s, ctx);
-            } finally {
+        // Leaves GPU backward mode after a real GPU failure and says exactly why.
+        //  - GPU still reachable: its newest weights and Adam moments are copied to
+        //    the CPU and training continues with the CPU backward pass (output layer
+        //    stays on the GPU).
+        //  - Device lost: the GPU copies are gone. The CPU arrays (as of the last
+        //    sync) are used and the CPU finishes the run; the number of lost
+        //    updates is reported.
+        async gpuDemoteBackward(f, s, ctx, error) {
+            const info = MyAIGPUKit.classifyGpuError(error);
+            let gone = info.code === "device-lost" || !!(ctx.gpu && ctx.gpu.deviceLost);
+            ctx.fallback = {
+                code: info.code, message: info.message, hint: info.hint,
+                atUpdate: s.adam ? s.adam.step : null,
+                scope: "backward-only", updatesLost: 0
+            };
+            s.gpuFull = null;
+
+            if (!gone) {
+                try {
+                    await this.syncGpuToCpu(f, s, ctx);
+                } catch (syncError) {
+                    gone = true;
+                    ctx.fallback.syncError = String(syncError && syncError.message ? syncError.message : syncError).split("\n")[0];
+                }
+            }
+
+            if (gone) {
+                ctx.fallback.scope = "all-gpu-work";
+                ctx.fallback.updatesLost = ctx.updatesSinceSync || 0;
+                ctx.abandoned = true;
                 ctx.gruResident = false;
                 ctx.bwdOK = false;
-                s.gpuFull = null;
-                try { ctx.gpu.clearAllGradients(); } catch (e) { /* ignore */ }
+                ctx.evalOK = false;
+                ctx.cpuStale = false;
+                s.gpuOut = null;
+                console.log("GPU lost (" + info.code + "): " + info.message + (info.hint ? " " + info.hint : "") +
+                    " Weights return to the last synced state (" + ctx.fallback.updatesLost +
+                    " optimizer updates lost); the CPU finishes this run.");
+                return;
             }
+
+            ctx.gruResident = false;
+            ctx.bwdOK = false;
+            try { ctx.gpu.clearAllGradients(); } catch (e) { /* ignore */ }
+            console.log("GPU backward disabled (" + info.code + "): " + info.message + (info.hint ? " " + info.hint : "") +
+                " Weights synced to the CPU; continuing with the CPU backward pass.");
+        }
+
+        // The CPU path for one mini-batch (used after the GPU was given up).
+        async trainBatchCPU(f, batch, bpttLength, s, clock) {
+            let batchLoss = 0;
+            for (const seq of batch) {
+                batchLoss += await this.runGenerator(
+                    this.trainSequenceGen(f, seq.tokens, 0, bpttLength, s, clock, seq.targetMask), clock);
+            }
+            return batchLoss;
         }
 
         // One mini-batch with the output layer on the GPU. Gradients accumulate in
         // `s` exactly like the CPU path; the caller then calls flushBatch().
         // Returns the sum over the batch of each sequence's mean loss.
         async trainBatchGPU(f, batch, bpttLength, s, clock, ctx) {
+            if (ctx.abandoned) return this.trainBatchCPU(f, batch, bpttLength, s, clock);
             if (ctx.gruResident) {
                 try {
                     return await this.trainBatchGPUFull(f, batch, bpttLength, s, clock, ctx);
                 } catch (error) {
-                    console.log("GPU backward failed, continuing with the CPU backward pass:",
-                        error && error.message ? String(error.message).split("\n")[0] : error);
-                    await this.gpuDemoteBackward(f, s, ctx);
+                    await this.gpuDemoteBackward(f, s, ctx, error);
+                    if (ctx.abandoned) return this.trainBatchCPU(f, batch, bpttLength, s, clock);
                 }
             }
             const H = f.H;
-            const {res} = await this.gpuForwardAndOutput(f, batch, s, clock, ctx);
+            let outputResult;
+            try {
+                outputResult = await this.gpuForwardAndOutput(f, batch, s, clock, ctx);
+            } catch (error) {
+                // The GPU output layer itself failed: give up the GPU for the rest of the run.
+                await this.gpuDemoteBackward(f, s, ctx, error);
+                ctx.abandoned = true;
+                ctx.evalOK = false;
+                s.gpuOut = null;
+                return this.trainBatchCPU(f, batch, bpttLength, s, clock);
+            }
+            const {res} = outputResult;
             s.gpuOut.sumSquares = res.sumSquares;
 
             const prof = s.prof;
@@ -6945,6 +7486,7 @@
         // Copies the GPU-resident output weights and Adam moments back into the
         // CPU arrays (needed before snapshots, CPU evaluation and the result).
         async syncGpuToCpu(f, s, ctx) {
+            if (ctx.abandoned) return;      // the GPU is gone; the CPU arrays are all there is
             const st = await ctx.gpu.readTrainState();
             f.oW.set(st.oW);
             f.oB.set(st.oB);
@@ -6971,6 +7513,7 @@
                 }
             }
             ctx.cpuStale = false;
+            ctx.updatesSinceSync = 0;
         }
 
         // Public entry: sets up the (optional) GPU engine, runs the job, and always
@@ -7116,6 +7659,13 @@
 
                     // GRU backward + GRU Adam on the GPU as well.
                     const defaultsNow = this.trainingDefaults || {};
+                    const pick = name => opts[name] !== undefined ? opts[name] : defaultsNow[name];
+                    gpuCtx.chunkOpts = {
+                        maxChunkRows: Number(pick("gpuChunkRows")) || 0,
+                        maxChunkSequences: Number(pick("gpuChunkSequences")) || 0,
+                        sortByLength: pick("gpuSortChunksByLength") !== false,
+                        allowChunking: pick("gpuChunking") !== false
+                    };
                     const wantBackward = opts.gpuBackward !== undefined
                         ? !!opts.gpuBackward : defaultsNow.gpuBackward !== false;
                     if (wantBackward) {
@@ -7123,6 +7673,15 @@
                             await gpuCtx.gpu.uploadGruAdamState(state.adam);
                             gpuCtx.gruResident = true;
                             console.log("GPU backward: ON (GRU backward pass, weight gradients and GRU Adam run on the GPU).");
+                            try {
+                                const rep = gpuCtx.gpu.memoryReport();
+                                const est = MyAIGPUKit.MyAIGPU.chunkEstimate(rep.plan, batchSize, maxSteps);
+                                console.log("GPU memory plan: " + rep.plan.rowCap + " rows per chunk (limit by buffer size " +
+                                    rep.plan.bindRows + ", by the " + rep.budgetMB + " MB budget " + rep.plan.budgetRows +
+                                    "); a batch of " + batchSize + " sequences up to " + maxSteps + " steps needs at most " +
+                                    est.chunks + " chunk(s) of ~" + est.estimatedChunkMB + " MB; fixed buffers " +
+                                    (rep.plan.fixedBytes / 1048576).toFixed(1) + " MB, " + (rep.plan.bytesPerRow) + " bytes per row.");
+                            } catch (e) { /* diagnostics only */ }
                         } else {
                             gpuCtx.bwdOK = false;
                         }
@@ -7486,6 +8045,18 @@
                 gpuTraining: gpuTrain,
                 gpuEvaluation: !!(gpuCtx && gpuCtx.evalOK),
                 gpuForward: !!(gpuCtx && gpuCtx.fwdChecked && gpuCtx.fwdOK),
+                gpuBackward: !!(gpuCtx && gpuCtx.backwardUsed && !gpuCtx.fallback),
+                gpuDiagnostics: gpuCtx ? (() => {
+                    let memory = null;
+                    try { memory = gpuCtx.gpu.memoryReport(); } catch (e) { memory = null; }
+                    return {
+                        backwardUsed: !!gpuCtx.backwardUsed,
+                        fallback: gpuCtx.fallback,
+                        gpuAbandoned: !!gpuCtx.abandoned,
+                        chunking: gpuCtx.chunkOpts,
+                        memory
+                    };
+                })() : null,
                 lrSchedule: scheduleName,
                 warmupSteps,
                 learningRateHistory,
@@ -8762,6 +9333,44 @@
 
         gpuDetails() {
             return this.reportAsync(() => gpuProbe());
+        }
+
+        // Estimates the GPU memory plan for a model/batch BEFORE training: rows per
+        // chunk, chunks per batch and the memory they need. Uses the buffer limit
+        // this engine would actually get from the adapter.
+        gpuMemoryPlan(args) {
+            return this.reportAsync(async () => {
+                const V = Math.floor(Number(args.VOCAB)), H = Math.floor(Number(args.HIDDEN)), E = Math.floor(Number(args.EMBED));
+                const B = Math.floor(Number(args.BATCH)), T = Math.floor(Number(args.LENGTH));
+                const budgetMB = Number(args.BUDGET);
+                for (const [n, v] of [["vocabulary", V], ["hidden", H], ["embedding", E], ["batch size", B], ["longest sequence", T]]) {
+                    if (!Number.isInteger(v) || v < 1) throw new Error("The " + n + " must be a whole number of at least 1.");
+                }
+                if (!Number.isFinite(budgetMB) || budgetMB < 32) throw new Error("The memory budget must be at least 32 MB.");
+                let maxBind = 128 * 1024 * 1024, source = "WebGPU default limit (128 MiB)";
+                try {
+                    if (typeof navigator !== "undefined" && navigator.gpu) {
+                        const a = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
+                        if (a && a.limits) {
+                            maxBind = Math.max(maxBind, Math.min(a.limits.maxStorageBufferBindingSize, a.limits.maxBufferSize, 512 * 1024 * 1024));
+                            source = "this adapter (capped at 512 MiB)";
+                        }
+                    }
+                } catch (e) { /* keep the default */ }
+                const K = MyAIGPUKit.MyAIGPU;
+                const plan = K.planMemory({V, H, E, maxPositions: 4096, maxBind, budgetBytes: budgetMB * 1024 * 1024});
+                const est = K.chunkEstimate(plan, B, T);
+                return {
+                    bufferLimitFrom: source,
+                    rowsPerChunk: plan.rowCap,
+                    limitedBy: plan.rowCap === plan.bindRows ? "buffer size limit" : "memory budget",
+                    bytesPerRow: plan.bytesPerRow,
+                    fixedBuffersMB: +(plan.fixedBytes / 1048576).toFixed(1),
+                    worstCaseBatch: {sequences: B, longestSequence: T, rows: B * T,
+                        chunks: est.chunks, sequencesPerChunk: est.sequencesPerChunk, chunkMB: est.estimatedChunkMB},
+                    fits: est.fits
+                };
+            });
         }
 
         gpuSelfTest() {
