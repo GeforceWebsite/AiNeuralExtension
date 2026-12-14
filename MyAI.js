@@ -2036,8 +2036,8 @@
                 // Sequences per optimizer update. 1 = update after every
                 // sequence (the original behaviour). Larger batches share one
                 // Adam update (much less optimizer work) but need a retested
-                // learning rate. Try 4, 8, 16.
-                batchSize: 32,
+                // learning rate. This benchmark build tests 64 sequences per update.
+                batchSize: 64,
 
                 // Sampled softmax for TRAINING only. 0 = exact softmax over the
                 // whole vocabulary (original). N > 0 = score only the correct
