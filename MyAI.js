@@ -1,12 +1,34 @@
 (function (Scratch) {
     "use strict";
 
-    // GEF ENGINE 9: chunked GPU backward. Large batches are split into
-    // GPU-sized chunks (sized from the device limits and a memory budget),
-    // gradients accumulate across chunks, and ONE Adam update is applied per
-    // batch. Buffers are pooled and reused; memory/chunk diagnostics and
-    // specific fallback reasons are reported. (Engine 8: GPU GRU-weight
-    // readback fix and Adam-state logging.)
+    // GEF ENGINE 10.1: padding-aware chunking. A batch is split into
+    // length-sorted sub-batches chosen to minimise padded rows plus a per-chunk
+    // overhead (an exact optimum, no change to the summed gradients). An online
+    // tuner measures whether splitting really pays on this GPU and keeps the
+    // faster policy. The chunk check now also compares the output-bias gradient
+    // (gOB). Opt-in "length-pooled" batch layout: much less padding, bounded
+    // change to how sequences are grouped.
+    //
+    // GEF ENGINE 10: training performance. On top of Engine 9 (chunked GPU
+    // backward, one Adam update per batch, pooled buffers, memory diagnostics):
+    //   9  adaptive batch-size recommendation (arithmetic from the device's
+    //      memory plan, optionally timed on the real GPU)
+    //   10 fused GPU kernels (gather and scatter folded into the output-layer
+    //      kernels, bias gradient folded into the weight-gradient kernel, one
+    //      compute pass per phase, one command buffer per chunk)
+    //   11 asynchronous GPU execution (chunk k+1 is submitted before chunk k is
+    //      read back; no waiting between GPU operations)
+    //   12 pipelined CPU/GPU execution (the CPU packs the next batch and
+    //      accumulates embedding gradients while the GPU computes)
+    //   13 dataset preprocessing cache (unchanged data is tokenized once)
+    //   14 precomputed sequence batches (packed upload arrays, cached chunk
+    //      plans, optional length-bucketed batch layout)
+    //   15 performance regression benchmark (Engine 9 path vs Engine 10 path,
+    //      plus comparison with earlier results)
+    // Every new path is verified against the Engine 9 kernels at start-up and
+    // switches itself off if anything differs. Engine 9's code is kept intact
+    // as the fallback (set gpuFusedKernels, gpuPipeline, precomputeBatches,
+    // datasetCache to false to run exactly Engine 9).
 
     // =====================================================================
     // COMBINED BUILD: My AI (CPU engine) + MyAIGPU (WebGPU) in ONE extension.
@@ -71,6 +93,8 @@
     const now = (typeof performance !== "undefined" && performance.now)
         ? () => performance.now()
         : () => Date.now();
+
+    const ENGINE_VERSION = 10;
 
     // SIMD output-layer kernels (scores4, grad4), compiled from WAT.
     const WASM_KERNELS_BASE64 = "AGFzbQEAAAABGwJgBn9/f39/fwBgDn9/f39/f39/f39/f39/AAIPAQNlbnYGbWVtb3J5AgABAwMCAAEHEwIHc2NvcmVzNAAABWdyYWQ0AAEKjxACqAQCCH8IeyAFQQN0IQsgBEEDdCEMAkADQCAGQQFqIARPDQEgACAGIAtsaiEHIAcgC2ohCCABIAZBA3RqKwMA/RQhDiAOIQ8gASAGQQN0aisDCP0UIRAgECERIAIhCSACIAVBBXRqIQoCQANAIAkgCk8NASAJ/QADACESIAn9AAMQIRMgB/0KAwAhFCAI/QoDACEVIA4gFCAS/fIB/fABIQ4gDyAUIBP98gH98AEhDyAQIBUgEv3yAf3wASEQIBEgFSAT/fIB/fABIREgCUEgaiEJIAdBCGohByAIQQhqIQgMAAsLIAMgBkEDdGohDSANIA79IQA5AwAgDSAQ/SEAOQMIIA0gDGohDSANIA79IQE5AwAgDSAQ/SEBOQMIIA0gDGohDSANIA/9IQA5AwAgDSAR/SEAOQMIIA0gDGohDSANIA/9IQE5AwAgDSAR/SEBOQMIIAZBAmohBgwACwsgBiAESQRAIAAgBiALbGohByABIAZBA3RqKwMA/RQhDiAOIQ8gAiEJIAIgBUEFdGohCgJAA0AgCSAKTw0BIAn9AAMAIRIgCf0AAxAhEyAH/QoDACEUIA4gFCAS/fIB/fABIQ4gDyAUIBP98gH98AEhDyAJQSBqIQkgB0EIaiEHDAALCyADIAZBA3RqIQ0gDSAO/SEAOQMAIA0gDGohDSANIA79IQE5AwAgDSAMaiENIA0gD/0hADkDACANIAxqIQ0gDSAP/SEBOQMACwviCwMLfw58DnsgDUEDdCEVIAxBA3QhFiANQX5xQQN0IRRBACEYAkADQCAOQQFqIAxPDQEgCyAOQQN0aiEXIBcrAwAhGSAXKwMIIR0gFyAWaiEXIBcrAwAhGiAXKwMIIR4gFyAWaiEXIBcrAwAhGyAXKwMIIR8gFyAWaiEXIBcrAwAhHCAXKwMIISAgAiAOQQN0aiEXIBcgFysDACAZoCAaoCAboCAcoDkDACAXIBcrAwggHaAgHqAgH6AgIKA5AwggGf0UIScgHf0UISsgGv0UISggHv0UISwgG/0UISkgH/0UIS0gHP0UISogIP0UIS4gACAOIBVsaiEPIA8gFWohECABIA4gFWxqIREgESAVaiESQQAhEwJAA0AgEyAUTw0BIAMgE2r9AAMAIS8gBCATav0AAwAhMCAFIBNq/QADACExIAYgE2r9AAMAITIgDyATav0AAwAhMyAQIBNq/QADACE0IBEgE2ohFyAXIBf9AAMAICcgL/3yASAoIDD98gH98AEgKSAx/fIB/fABICogMv3yAf3wAf3wAf0LAwAgEiATaiEXIBcgF/0AAwAgKyAv/fIBICwgMP3yAf3wASAtIDH98gH98AEgLiAy/fIB/fAB/fAB/QsDACAHIBNqIRcgFyAX/QADACAzICf98gEgNCAr/fIB/fAB/fAB/QsDACAIIBNqIRcgFyAX/QADACAzICj98gEgNCAs/fIB/fAB/fAB/QsDACAJIBNqIRcgFyAX/QADACAzICn98gEgNCAt/fIB/fAB/fAB/QsDACAKIBNqIRcgFyAX/QADACAzICr98gEgNCAu/fIB/fAB/fAB/QsDACATQRBqIRMMAAsLIBQgFUkEQCADIBRqKwMAISEgBCAUaisDACEiIAUgFGorAwAhIyAGIBRqKwMAISQgDyAUaisDACElIBAgFGorAwAhJiARIBRqIRcgFyAXKwMAIBkgIaIgGiAioqAgGyAjoqAgHCAkoqCgOQMAIBIgFGohFyAXIBcrAwAgHSAhoiAeICKioCAfICOioCAgICSioKA5AwAgByAUaiEXIBcgFysDACAlIBmiICYgHaKgoDkDACAIIBRqIRcgFyAXKwMAICUgGqIgJiAeoqCgOQMAIAkgFGohFyAXIBcrAwAgJSAboiAmIB+ioKA5AwAgCiAUaiEXIBcgFysDACAlIByiICYgIKKgoDkDAAsgDkECaiEODAALCyAOIAxJBEAgCyAOQQN0aiEXIBcrAwAhGSAXIBZqIRcgFysDACEaIBcgFmohFyAXKwMAIRsgFyAWaiEXIBcrAwAhHCACIA5BA3RqIRcgFyAXKwMAIBmgIBqgIBugIBygOQMAIBn9FCEnIBr9FCEoIBv9FCEpIBz9FCEqIAAgDiAVbGohDyABIA4gFWxqIRFBACETAkADQCATIBRPDQEgAyATav0AAwAhLyAEIBNq/QADACEwIAUgE2r9AAMAITEgBiATav0AAwAhMiAPIBNq/QADACEzIBEgE2ohFyAXIBf9AAMAICcgL/3yASAoIDD98gH98AEgKSAx/fIB/fABICogMv3yAf3wAf3wAf0LAwAgByATaiEXIBcgF/0AAwAgMyAn/fIB/fAB/QsDACAIIBNqIRcgFyAX/QADACAzICj98gH98AH9CwMAIAkgE2ohFyAXIBf9AAMAIDMgKf3yAf3wAf0LAwAgCiATaiEXIBcgF/0AAwAgMyAq/fIB/fAB/QsDACATQRBqIRMMAAsLIBQgFUkEQCADIBRqKwMAISEgBCAUaisDACEiIAUgFGorAwAhIyAGIBRqKwMAISQgDyAUaisDACElIBEgFGohFyAXIBcrAwAgGSAhoiAaICKioCAbICOioCAcICSioKA5AwAgByAUaiEXIBcgFysDACAlIBmioDkDACAIIBRqIRcgFyAXKwMAICUgGqKgOQMAIAkgFGohFyAXIBcrAwAgJSAboqA5AwAgCiAUaiEXIBcgFysDACAlIByioDkDAAsLCw==";
@@ -797,9 +821,152 @@
     }
     `;
 
+    // ------------------------------------------------------------------
+    // Engine 10: fused output-layer kernels. They do the same arithmetic in
+    // the same order as logits / dh / go + gob; they only skip the gather and
+    // scatter copies and the separate bias-gradient pass (fewer dispatches,
+    // less memory traffic). The start-up check compares them with the
+    // Engine 9 kernels and falls back to those if anything differs.
+    // ------------------------------------------------------------------
+
+    // L[m,v] = B[v] + sum_h cache[idx[m],h] * W[v,h]       (gather fused in)
+        const WGSL_LOGITS_G = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> idx: array<u32>;
+    @group(0) @binding(2) var<storage, read> cache: array<f32>;
+    @group(0) @binding(3) var<storage, read> W: array<f32>;
+    @group(0) @binding(4) var<storage, read> B: array<f32>;
+    @group(0) @binding(5) var<storage, read_write> L: array<f32>;
+
+    var<workgroup> tA: array<f32, 256>;
+    var<workgroup> tB: array<f32, 256>;
+
+    @compute @workgroup_size(16, 16)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let tx = li.x;
+        let ty = li.y;
+        let m = wg.y * 16u + ty;
+        let v = wg.x * 16u + tx;
+        var acc: f32 = 0.0;
+        let nt = (p.H + 15u) / 16u;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let k = t * 16u + tx;
+            var a: f32 = 0.0;
+            if (m < p.M && k < p.H) { a = cache[idx[m] * p.H + k]; }
+            tA[ty * 16u + tx] = a;
+            let vr = wg.x * 16u + ty;
+            var b: f32 = 0.0;
+            if (vr < p.V && k < p.H) { b = W[vr * p.H + k]; }
+            tB[ty * 16u + tx] = b;
+            workgroupBarrier();
+            for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                acc = acc + tA[ty * 16u + kk] * tB[tx * 16u + kk];
+            }
+            workgroupBarrier();
+        }
+        if (m < p.M && v < p.V) {
+            if (v == 0u || v == 2u) { L[m * p.V + v] = 0.0; }
+            else { L[m * p.V + v] = acc + B[v]; }
+        }
+    }
+    `;
+
+    // dhFull[idx[m],h] = sum_v D[m,v] * W[v,h]              (scatter fused in)
+        const WGSL_DH_S = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> idx: array<u32>;
+    @group(0) @binding(2) var<storage, read> D: array<f32>;
+    @group(0) @binding(3) var<storage, read> W: array<f32>;
+    @group(0) @binding(4) var<storage, read_write> dhFull: array<f32>;
+
+    var<workgroup> tA: array<f32, 256>;
+    var<workgroup> tB: array<f32, 256>;
+
+    @compute @workgroup_size(16, 16)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let tx = li.x;
+        let ty = li.y;
+        let m = wg.y * 16u + ty;
+        let h = wg.x * 16u + tx;
+        var acc: f32 = 0.0;
+        let nt = (p.V + 15u) / 16u;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let kx = t * 16u + tx;
+            var a: f32 = 0.0;
+            if (m < p.M && kx < p.V) { a = D[m * p.V + kx]; }
+            tA[ty * 16u + tx] = a;
+            let ky = t * 16u + ty;
+            var b: f32 = 0.0;
+            if (ky < p.V && h < p.H) { b = W[ky * p.H + h]; }
+            tB[ty * 16u + tx] = b;
+            workgroupBarrier();
+            for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                acc = acc + tA[ty * 16u + kk] * tB[kk * 16u + tx];
+            }
+            workgroupBarrier();
+        }
+        if (m < p.M && h < p.H) { dhFull[idx[m] * p.H + h] = acc; }
+    }
+    `;
+
+    // gO[v,h] += sum_m D[m,v] * cache[idx[m],h]  (gather fused in)
+    // gOB[v]  += sum_m D[m,v]                    (bias gradient fused in: the
+    //            workgroups with wg.x == 0 add the column sums in row order,
+    //            exactly the order of the separate gob kernel)
+        const WGSL_GO_F = HDR + /* wgsl */`
+    @group(0) @binding(1) var<storage, read> idx: array<u32>;
+    @group(0) @binding(2) var<storage, read> cache: array<f32>;
+    @group(0) @binding(3) var<storage, read> D: array<f32>;
+    @group(0) @binding(4) var<storage, read_write> gO: array<f32>;
+    @group(0) @binding(5) var<storage, read_write> gOB: array<f32>;
+
+    var<workgroup> tA: array<f32, 256>;
+    var<workgroup> tB: array<f32, 256>;
+
+    @compute @workgroup_size(16, 16)
+    fn main(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+        let tx = li.x;
+        let ty = li.y;
+        let v = wg.y * 16u + ty;
+        let h = wg.x * 16u + tx;
+        var acc: f32 = 0.0;
+        var bacc: f32 = 0.0;
+        let nt = (p.M + 15u) / 16u;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let mr = t * 16u + ty;
+            // A tile stored transposed: tA[vLocal * 16 + k], vLocal = tx, k = ty
+            let vc = wg.y * 16u + tx;
+            var a: f32 = 0.0;
+            if (mr < p.M && vc < p.V) { a = D[mr * p.V + vc]; }
+            tA[tx * 16u + ty] = a;
+            var b: f32 = 0.0;
+            if (mr < p.M && h < p.H) { b = cache[idx[mr] * p.H + h]; }
+            tB[ty * 16u + tx] = b;
+            workgroupBarrier();
+            for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                acc = acc + tA[ty * 16u + kk] * tB[kk * 16u + tx];
+            }
+            if (tx == 0u) {
+                for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+                    bacc = bacc + tA[ty * 16u + kk];
+                }
+            }
+            workgroupBarrier();
+        }
+        if (v < p.V && h < p.H) {
+            gO[v * p.H + h] = gO[v * p.H + h] + acc;
+        }
+        if (wg.x == 0u && tx == 0u && v < p.V) {
+            gOB[v] = gOB[v] + bacc;
+        }
+    }
+    `;
+
         const WGSL = {scatter: WGSL_SCATTER, bwd: WGSL_BWD, wgrad: WGSL_WGRAD, bias: WGSL_BIAS, sumsqr: WGSL_SUMSQR,
             logits: WGSL_LOGITS, softmax: WGSL_SOFTMAX, dh: WGSL_DH, go: WGSL_GO, gob: WGSL_GOB,
-            eval: WGSL_EVAL, sumsq: WGSL_SUMSQ, adam: WGSL_ADAM, fwd: WGSL_FWD, gather: WGSL_GATHER};
+            eval: WGSL_EVAL, sumsq: WGSL_SUMSQ, adam: WGSL_ADAM, fwd: WGSL_FWD, gather: WGSL_GATHER,
+            logitsG: WGSL_LOGITS_G, dhS: WGSL_DH_S, goF: WGSL_GO_F};
 
     // ------------------------------------------------------------------
     // CPU references (Float64, the SAME arithmetic as MyAI.js)
@@ -1087,7 +1254,165 @@
             }
         }
 
+
+        // Chooses, by measurement, how aggressively a batch is split into
+        // length-sorted chunks. Candidates differ in `overheadRows`: the price of one
+        // extra chunk expressed in padded rows (Infinity = never split beyond what
+        // memory requires, the Engine 9/10 behaviour, always candidate 0 and the
+        // fallback). Every candidate gets `trials` counted batches in round-robin
+        // order (after `warmup` uncounted baseline batches); the winner is the one
+        // with the lowest median time per real token, and it must beat the baseline
+        // by `margin` to be adopted. The test repeats every `recheckEvery` batches,
+        // because the best choice depends on the GPU and on the data.
+        class PaddingTuner {
+            constructor(candidates, o) {
+                const opt = o || {};
+                this.candidates = candidates;
+                this.trials = Math.max(1, opt.trials || 4);
+                this.warmup = Math.max(0, opt.warmup === undefined ? 3 : opt.warmup);
+                this.recheckEvery = Math.max(10, opt.recheckEvery || 400);
+                this.margin = opt.margin === undefined ? 0.03 : opt.margin;
+                this.chosen = candidates[0];
+                this.samples = new Map();
+                this.decisions = [];
+                this.sinceDecision = 0;
+                this.pending = 0;
+                this._schedule(this.warmup, this.trials);
+            }
+
+            _schedule(warm, trials) {
+                this.queue = [];
+                for (let i = 0; i < warm; i++) this.queue.push({c: this.candidates[0], counted: false});
+                for (let t = 0; t < trials; t++) for (const c of this.candidates) this.queue.push({c, counted: true});
+                this.samples = new Map(this.candidates.map(c => [c.name, []]));
+                this.exploring = true;
+            }
+
+            // -> {candidate, counted}. counted batches must be passed to record().
+            pick() {
+                if (this.queue.length) {
+                    const item = this.queue.shift();
+                    if (item.counted) this.pending++;
+                    return item;
+                }
+                return {c: this.chosen, counted: false};
+            }
+
+            record(name, ms, realTokens) {
+                const list = this.samples.get(name);
+                if (!list || !(realTokens > 0) || !Number.isFinite(ms)) { this.pending = Math.max(0, this.pending - 1); return; }
+                this.pending = Math.max(0, this.pending - 1);
+                list.push(ms / realTokens);
+                if (this.exploring && !this.queue.length && this.pending === 0) this._decide();
+            }
+
+            noteBatch() {
+                if (this.exploring) return;
+                if (++this.sinceDecision >= this.recheckEvery) {
+                    this.sinceDecision = 0;
+                    this._schedule(0, Math.max(2, Math.floor(this.trials / 2)));
+                }
+            }
+
+            _median(list) {
+                if (!list.length) return null;
+                const a = list.slice().sort((x, y) => x - y);
+                const m = a.length >> 1;
+                return a.length % 2 ? a[m] : 0.5 * (a[m - 1] + a[m]);
+            }
+
+            _decide() {
+                const base = this.candidates[0];
+                const med = new Map();
+                for (const c of this.candidates) med.set(c.name, this._median(this.samples.get(c.name)));
+                let best = base, bestV = med.get(base.name);
+                for (const c of this.candidates) {
+                    const v = med.get(c.name);
+                    if (v !== null && bestV !== null && v < bestV) { best = c; bestV = v; }
+                }
+                const baseV = med.get(base.name);
+                const adopt = best !== base && baseV !== null && bestV < baseV * (1 - this.margin);
+                this.chosen = adopt ? best : base;
+                const msPerKToken = {};
+                for (const c of this.candidates) { const v = med.get(c.name); msPerKToken[c.name] = v === null ? null : +(v * 1000).toFixed(4); }
+                this.decisions.push({chosen: this.chosen.name, msPerKToken, samples: this.candidates.map(c => this.samples.get(c.name).length)});
+                if (this.decisions.length > 12) this.decisions.shift();
+                this.exploring = false;
+                this.sinceDecision = 0;
+            }
+
+            summary() {
+                return {chosen: this.chosen.name, exploring: this.exploring, decisions: this.decisions.slice(),
+                    candidates: this.candidates.map(c => ({name: c.name, overheadRows: Number.isFinite(c.overheadRows) ? c.overheadRows : "never split"}))};
+            }
+        }
+
+        const DEFAULT_PADDING_CANDIDATES = [
+            {name: "whole", overheadRows: Infinity},
+            {name: "split-4096", overheadRows: 4096},
+            {name: "split-1024", overheadRows: 1024},
+            {name: "split-256", overheadRows: 256}
+        ];
+        // One tuner per model shape for the whole page session, so a new training
+        // run does not have to repeat the exploration.
+        const PADDING_TUNERS = new Map();
+
         const MB = 1024 * 1024;
+
+        // ------------------------------------------------------------------
+        // Engine 10: packed sequences and prepared chunks. Everything here is
+        // plain typed-array work, so it can run while the GPU is busy, and the
+        // per-sequence part is cached for as long as the sequence object lives
+        // (a cached dataset keeps its sequences between training runs).
+        // ------------------------------------------------------------------
+        const seqPackCache = new WeakMap();
+
+        // {T, tokens: Uint32Array(T) inputs, scoredPos: positions that count
+        // toward the loss, scoredTgt: the token predicted at each of them}
+        function seqPack(seq) {
+            const tokens = seq.tokens, mask = seq.targetMask;
+            let p = seqPackCache.get(seq);
+            if (p && p.src === tokens && p.maskSrc === mask && p.len === tokens.length) return p;
+            const T = tokens.length - 1;
+            const t32 = new Uint32Array(T);
+            let cnt = 0;
+            for (let t = 0; t < T; t++) {
+                t32[t] = tokens[t];
+                if (!mask || mask[t] === 1) cnt++;
+            }
+            const pos = new Uint32Array(cnt), tgt = new Uint32Array(cnt);
+            let r = 0;
+            for (let t = 0; t < T; t++) {
+                if (!mask || mask[t] === 1) { pos[r] = t; tgt[r] = tokens[t + 1]; r++; }
+            }
+            p = {src: tokens, maskSrc: mask, len: tokens.length, T, tokens: t32, scoredPos: pos, scoredTgt: tgt};
+            seqPackCache.set(seq, p);
+            return p;
+        }
+
+        // Upload arrays for one chunk: arr = [T per sequence | tokens, row-major
+        // B x maxT], idx = row index (b * maxT + t) of every scored position,
+        // tg = its target token, counts = scored positions per sequence.
+        function packChunk(seqs, order, maxT) {
+            const B = order.length;
+            const packs = new Array(B);
+            let M = 0;
+            for (let k = 0; k < B; k++) { packs[k] = seqPack(seqs[order[k]]); M += packs[k].scoredPos.length; }
+            if (M < 1) throw new GpuFailure("validation", "A chunk has no scored positions.");
+            const arr = new Uint32Array(B + B * maxT);
+            const idx = new Uint32Array(M), tg = new Uint32Array(M), counts = new Uint32Array(B);
+            let r = 0;
+            for (let k = 0; k < B; k++) {
+                const p = packs[k], base = k * maxT;
+                arr[k] = p.T;
+                arr.set(p.tokens, B + base);
+                const n = p.scoredPos.length;
+                counts[k] = n;
+                for (let j = 0; j < n; j++) { idx[r] = base + p.scoredPos[j]; tg[r] = p.scoredTgt[j]; r++; }
+            }
+            return {B, maxT, M, arr, idx, tg, counts, order: order.slice(), rows: B * maxT,
+                bytes: arr.byteLength + idx.byteLength + tg.byteLength + counts.byteLength};
+        }
 
     // ------------------------------------------------------------------
     // The GPU engine
@@ -1107,13 +1432,14 @@
                 const fixedFloats = 4 * V * H + 4 * V + P * V + 2 * P * H + 4 * P +
                     gwLen + 3 * D + (P * H + P + 1) + 2 * P;
                 const fixedBytes = fixedFloats * 4;
-                const floatsPerRow = 9 * H + 2 * E + 3;        // cache 5H, gates 3H, dh H, dEmb E, loss, staging E+1, token
+                const stagingCopies = Math.max(1, Math.floor(o.stagingCopies) || 1);   // 2 = pipelined read-back
+                const floatsPerRow = 9 * H + 2 * E + 3 + (stagingCopies - 1) * (E + 1);   // cache 5H, gates 3H, dh H, dEmb E, loss, staging E+1 (each copy), token
                 const bytesPerRow = floatsPerRow * 4;
                 const bindRows = Math.floor(maxBind / (4 * Math.max(5 * H, E, 1)));
                 const budgetRows = Math.floor(Math.max(budget - fixedBytes, 16 * MB) / bytesPerRow);
                 const rowCap = Math.max(1, Math.min(bindRows, budgetRows, 1 << 20));
                 const seqCap = Math.min(4096, 65535);
-                return {V, H, E, maxPositions: P, maxBindBytes: maxBind, budgetBytes: budget,
+                return {V, H, E, maxPositions: P, maxBindBytes: maxBind, budgetBytes: budget, stagingCopies,
                     fixedBytes, bytesPerRow, bindRows, budgetRows, rowCap, seqCap,
                     rowCapBytes: rowCap * bytesPerRow};
             }
@@ -1245,7 +1571,14 @@
                 this.maxBind = maxBind;
                 this.pool = new GpuBufferPool(device);
                 this.deviceLost = null;
-                this.stats = {batches: 0, chunks: 0, rows: 0, realTokens: 0, maxChunksInBatch: 0, chunkMs: 0};
+                this.stats = {batches: 0, chunks: 0, rows: 0, realTokens: 0, maxChunksInBatch: 0, chunkMs: 0,
+                    waitMs: 0, submits: 0, fastBatches: 0, prepHits: 0, pipelinedChunks: 0};
+                // Engine 10 fast path. Everything stays off (= Engine 9) until the caller's
+                // start-up check has passed and switches it on.
+                this.stagingCopies = opts.pipeline === false ? 1 : 2;
+                this.fast = {enabled: false, fused: false, pipeline: false, precompute: false, reason: null};
+                this.fastReady = false;
+                this.wantSecondStaging = false;
                 this.lastBatch = null;
                 if (device.lost && device.lost.then) {
                     device.lost.then(info => { this.deviceLost = info || {reason: "unknown"}; });
@@ -1602,7 +1935,8 @@
                 if (gwLen * 4 > this.maxBind) throw new GpuFailure("buffer-limit", "GRU weights exceed the device buffer limit.");
                 this.E = E;
                 this.gwLen = gwLen;
-                this.plan = MyAIGPU.planMemory({V, H, E, maxPositions: P, maxBind: this.maxBind, budgetBytes: this.budgetBytes});
+                this.plan = MyAIGPU.planMemory({V, H, E, maxPositions: P, maxBind: this.maxBind, budgetBytes: this.budgetBytes,
+                    stagingCopies: this.stagingCopies});
                 this.rowCap = this.plan.rowCap;
                 this.seqCap = this.plan.seqCap;
                 const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
@@ -1646,6 +1980,9 @@
                     want("dEmb", rows * E * 4, S | CD | CS, cap * E * 4);
                     want("lossAll", rows * 4, S | CD | CS, cap * 4);
                     want("stagingT", (rows * (E + 1) + 4) * 4, GPUBufferUsage.MAP_READ | CD, (cap * (E + 1) + 4) * 4);
+                    if (this.wantSecondStaging) {
+                        want("stagingT2", (rows * (E + 1) + 4) * 4, GPUBufferUsage.MAP_READ | CD, (cap * (E + 1) + 4) * 4);
+                    }
                 }
                 if (grew) this._makeRowGroups();
             }
@@ -1665,6 +2002,11 @@
                     this.groups.wgradR = bg(this.pipes.wgrad, [b.uniWR, b.ga, b.cache, b.seq, b.gw, b.gg]);
                     this.groups.wgradI = bg(this.pipes.wgrad, [b.uniWI, b.ga, b.cache, b.seq, b.gw, b.gg]);
                     this.groups.bias = bg(this.pipes.bias, [b.uniBS, b.ga, b.gg]);
+                    if (this.fastReady) {
+                        this.groups.logitsG = bg(this.pipes.logitsG, [b.uni, b.idx, b.cache, b.W, b.B, b.L]);
+                        this.groups.dhS = bg(this.pipes.dhS, [b.uni, b.idx, b.L, b.W, b.dhFull]);
+                        this.groups.goF = bg(this.pipes.goF, [b.uni, b.idx, b.cache, b.L, b.gO, b.gOB]);
+                    }
                 }
             }
 
@@ -1965,13 +2307,103 @@
             // ordered longest-first so chunks hold similar lengths and carry little
             // padding; opts.sortByLength === false keeps the given order.
             // The summed gradients do not depend on how the batch is split.
+            // Turns the padding options into a concrete overhead for this batch.
+            //   paddingPolicy  "off" (default for direct calls: Engine 9/10 behaviour),
+            //                  "auto" (the tuner decides), "aggressive" (split a lot),
+            //                  or a number = chunkOverheadRows
+            //   chunkOverheadRows  explicit number (>= 0) overrides the policy
+            //   maxChunksPerBatch  upper limit for padding-driven splitting (default 8)
+            // Padding-aware splitting needs the length-sorted order and chunking.
+            _resolvePadding(opts) {
+                const o = opts || {};
+                if (o.sortByLength === false || o.allowChunking === false) return o;
+                let pol = o.paddingPolicy;
+                if (typeof pol === "number") { o.chunkOverheadRows = pol; pol = "fixed"; }
+                if (Number.isFinite(o.chunkOverheadRows) && o.chunkOverheadRows >= 0) {
+                    return {...o, _pad: {name: "fixed-" + o.chunkOverheadRows, counted: false}};
+                }
+                if (pol === "aggressive") {
+                    return {...o, chunkOverheadRows: 256, maxChunksPerBatch: o.maxChunksPerBatch || 16,
+                        _pad: {name: "aggressive", counted: false}};
+                }
+                if (pol === "auto") {
+                    if (!this.padTuner) {
+                        const key = this.V + "x" + this.H + "x" + (this.E || 0);
+                        if (!PADDING_TUNERS.has(key)) PADDING_TUNERS.set(key, new PaddingTuner(DEFAULT_PADDING_CANDIDATES, o.paddingTuner));
+                        this.padTuner = PADDING_TUNERS.get(key);
+                    }
+                    const item = this.padTuner.pick();
+                    return {...o, chunkOverheadRows: item.c.overheadRows, _pad: {name: item.c.name, counted: item.counted}};
+                }
+                return o;
+            }
+
             planChunks(seqs, opts) {
+                const o = this._resolvePadding(opts);
+                const plan = MyAIGPU.planChunksFor(this, seqs, o);
+                plan.policyName = o._pad ? o._pad.name : null;
+                plan.policyCounted = !!(o._pad && o._pad.counted);
+                return plan;
+            }
+
+            // Called when a batch finished: feeds the tuner and the padding statistics.
+            _noteBatch(plan, ms) {
+                this.stats.baselineRows = (this.stats.baselineRows || 0) + (plan.baselineRows || plan.rows);
+                this.stats.baselineChunks = (this.stats.baselineChunks || 0) + (plan.baselineChunks || plan.chunks.length);
+                if (this.padTuner) {
+                    if (plan.policyCounted) this.padTuner.record(plan.policyName, ms, plan.realTokens);
+                    else this.padTuner.noteBatch();
+                }
+            }
+
+            // Optimal split of a LENGTH-SORTED (longest first) list into consecutive
+            // chunks. A chunk of n sequences costs overheadRows + n * (its longest
+            // length); this minimises the total exactly (dynamic programming over
+            // every possible cut, O(n^2) at worst), subject to the chunk caps. If the
+            // optimum has more than maxChunks chunks the overhead is doubled until it
+            // does not. Returns [[start, end), ...] over the sorted list.
+            static partitionByPadding(lens, seqLimit, rowLimit, overheadRows, maxChunks) {
+                const n = lens.length;
+                const solve = F => {
+                    const best = new Float64Array(n + 1).fill(Infinity);
+                    const from = new Int32Array(n + 1).fill(-1);
+                    const used = new Int32Array(n + 1);          // chunks in the best plan so far
+                    best[0] = 0;
+                    for (let j = 1; j <= n; j++) {
+                        // chunk = [i, j): longest first, so its height is lens[i]; growing
+                        // the chunk only raises the height and the count, so stop at a cap.
+                        for (let i = j - 1; i >= 0; i--) {
+                            const cnt = j - i, T = lens[i];
+                            if (cnt > seqLimit || cnt * T > rowLimit) break;
+                            const cost = best[i] + F + cnt * T;
+                            // equal cost: prefer fewer chunks (matters when the overhead is 0)
+                            if (cost < best[j] || (cost === best[j] && used[i] + 1 < used[j])) {
+                                best[j] = cost; from[j] = i; used[j] = used[i] + 1;
+                            }
+                        }
+                    }
+                    const ranges = [];
+                    for (let j = n; j > 0; j = from[j]) ranges.push([from[j], j]);
+                    ranges.reverse();
+                    return ranges;
+                };
+                let F = Math.max(0, overheadRows);
+                let ranges = solve(F);
+                for (let guard = 0; ranges.length > maxChunks && guard < 40; guard++) {
+                    F = Math.max(F * 2, 1);
+                    ranges = solve(F);
+                }
+                return ranges;
+            }
+
+            // The planning itself needs only the two caps, so it also runs without a device.
+            static planChunksFor(caps, seqs, opts) {
                 const o = opts || {};
                 const B = seqs.length;
                 const lens = new Array(B);
                 let real = 0;
                 for (let i = 0; i < B; i++) { lens[i] = seqs[i].tokens.length - 1; real += lens[i]; }
-                let seqLimit = this.seqCap, rowLimit = this.rowCap;
+                let seqLimit = caps.seqCap, rowLimit = caps.rowCap;
                 if (o.maxChunkSequences > 0) seqLimit = Math.min(seqLimit, Math.floor(o.maxChunkSequences));
                 if (o.maxChunkRows > 0) rowLimit = Math.min(rowLimit, Math.floor(o.maxChunkRows));
                 for (let i = 0; i < B; i++) {
@@ -1984,25 +2416,49 @@
                 }
                 const order = new Array(B);
                 for (let i = 0; i < B; i++) order[i] = i;
-                if (o.sortByLength !== false) order.sort((a, c) => (lens[c] - lens[a]) || (a - c));
+                const sorted = o.sortByLength !== false;
+                if (sorted) order.sort((a, c) => (lens[c] - lens[a]) || (a - c));
 
-                const chunks = [];
-                let cur = null;
-                for (const i of order) {
-                    const T = lens[i];
-                    if (cur) {
-                        const maxT = Math.max(cur.maxT, T);
-                        if (cur.order.length + 1 <= seqLimit && (cur.order.length + 1) * maxT <= rowLimit) {
-                            cur.order.push(i);
-                            cur.maxT = maxT;
-                            continue;
+                // What memory alone would force (longest-first greedy fill).
+                const greedy = () => {
+                    const out = [];
+                    let cur = null;
+                    for (let k = 0; k < B; k++) {
+                        const T = lens[order[k]];
+                        if (cur) {
+                            const maxT = Math.max(cur.maxT, T);
+                            if (cur.end - cur.start + 1 <= seqLimit && (cur.end - cur.start + 1) * maxT <= rowLimit) {
+                                cur.end = k + 1;
+                                cur.maxT = maxT;
+                                continue;
+                            }
+                            out.push(cur);
                         }
-                        chunks.push(cur);
+                        cur = {start: k, end: k + 1, maxT: T};
                     }
-                    cur = {order: [i], maxT: T};
-                }
-                chunks.push(cur);
+                    out.push(cur);
+                    return out;
+                };
+                let spans = greedy();
+                let baselineRows = 0;
+                for (const c of spans) baselineRows += (c.end - c.start) * c.maxT;
+                const baselineChunks = spans.length;
 
+                // Padding-aware sub-batching (exact: only changes how the same
+                // sequences are grouped, never which gradients are summed).
+                const F = o.chunkOverheadRows;
+                if (sorted && Number.isFinite(F) && F >= 0 && o.allowChunking !== false && B > 1) {
+                    const sortedLens = order.map(i => lens[i]);
+                    const maxChunks = Math.max(1, Math.floor(o.maxChunksPerBatch || 8));
+                    const ranges = MyAIGPU.partitionByPadding(sortedLens, seqLimit, rowLimit, F, maxChunks);
+                    const cand = ranges.map(([a, b]) => ({start: a, end: b, maxT: sortedLens[a]}));
+                    let rows = 0;
+                    for (const c of cand) rows += (c.end - c.start) * c.maxT;
+                    // Use it only if it is better under the same cost model.
+                    if (cand.length * F + rows < baselineChunks * F + baselineRows) spans = cand;
+                }
+
+                const chunks = spans.map(c => ({order: order.slice(c.start, c.end), maxT: c.maxT}));
                 if (o.allowChunking === false && chunks.length > 1) {
                     throw new GpuFailure("batch-too-large",
                         "The batch needs " + chunks.length + " GPU chunks but chunking is switched off.",
@@ -2018,7 +2474,9 @@
                     rows += c.rows;
                 }
                 return {chunks, maxRows, maxSeqs, rows, realTokens: real,
-                    paddingRatio: rows > 0 ? 1 - real / rows : 0};
+                    paddingRatio: rows > 0 ? 1 - real / rows : 0,
+                    baselineRows, baselineChunks,
+                    baselinePaddingRatio: baselineRows > 0 ? 1 - real / baselineRows : 0};
             }
 
             // One chunk through forward, output layer, BPTT and the weight-gradient
@@ -2143,7 +2601,7 @@
             //          sumSqOut, sumSqGru, plan, chunks, single?, debug?}.
             // seqs: [{tokens, targetMask}]; opts: {bptt, debug, maxChunkRows,
             // maxChunkSequences, sortByLength, allowChunking, onChunk}
-            async trainBatchFull(seqs, opts) {
+            async _trainBatchLegacy(seqs, opts) {
                 if (!this.weightsLoaded) throw new GpuFailure("validation", "Call uploadOutputWeights() first.");
                 if (!this.gruReady) throw new GpuFailure("validation", "Call uploadGruWeights() first.");
                 await this._ensureBackward();
@@ -2199,8 +2657,10 @@
                 this.stats.realTokens += plan.realTokens;
                 this.stats.chunkMs += ms;
                 this.stats.maxChunksInBatch = Math.max(this.stats.maxChunksInBatch, plan.chunks.length);
+                this._noteBatch(plan, ms);
                 this.lastBatch = {sequences: B, chunks: chunkInfo, rows: plan.rows, realTokens: plan.realTokens,
-                    paddingRatio: +plan.paddingRatio.toFixed(4), ms: +ms.toFixed(2)};
+                    paddingRatio: +plan.paddingRatio.toFixed(4), baselinePaddingRatio: +(plan.baselinePaddingRatio || 0).toFixed(4),
+                    policy: plan.policyName || "off", ms: +ms.toFixed(2)};
 
                 const res = {M, seqLoss, sumSqOut, sumSqGru, plan: this.lastBatch, chunks: plan.chunks.length,
                     dims: lastDims, single};
@@ -2217,6 +2677,360 @@
                     }
                 }
                 return res;
+            }
+
+            // ---------------- Engine 10: prepared batches, fused kernels, pipelining ----------------
+
+            // Plan + packed upload arrays for one batch. Pure CPU work on typed
+            // arrays: it can run while the GPU is busy (see opts.idleWork) and be
+            // kept when the same batch comes back (length-bucketed layout).
+            prepareBatch(seqs, opts) {
+                const plan = this.planChunks(seqs, opts);
+                const chunks = new Array(plan.chunks.length);
+                let bytes = 0;
+                for (let c = 0; c < chunks.length; c++) {
+                    chunks[c] = packChunk(seqs, plan.chunks[c].order, plan.chunks[c].maxT);
+                    bytes += chunks[c].bytes;
+                }
+                return {source: seqs, B: seqs.length, plan, chunks, bytes};
+            }
+
+            // Builds the fused kernels the first time they are wanted. Errors are
+            // caught by the caller, so a browser that rejects them just keeps the
+            // Engine 9 kernels.
+            async _ensureFast() {
+                if (this.fastReady) return;
+                await this._ensureBackward();
+                const d = this.device;
+                d.pushErrorScope("validation");
+                let failure = null;
+                try {
+                    const pipe = async (name, code) => {
+                        const module = await this._module(name, code);
+                        return d.createComputePipeline({layout: "auto", compute: {module, entryPoint: "main"}, label: name});
+                    };
+                    this.pipes.logitsG = await pipe("logitsG", WGSL.logitsG);
+                    this.pipes.dhS = await pipe("dhS", WGSL.dhS);
+                    this.pipes.goF = await pipe("goF", WGSL.goF);
+                    this.fastReady = true;
+                    this._makeRowGroups();
+                } catch (error) {
+                    failure = error;
+                }
+                const scoped = await d.popErrorScope();
+                if (failure || scoped) {
+                    this.fastReady = false;
+                    throw failure || new Error("GPU fused-kernel setup failed: " + scoped.message);
+                }
+            }
+
+            _forwardParams(B, maxT) {
+                const V = this.V, H = this.H, E = this.E;
+                const oUW = V * E, oUR = oUW + H * E, oUB = oUR + H * H, oRW = oUB + H, oRR = oRW + H * E,
+                    oRB = oRR + H * H, oCW = oRB + H, oCR = oCW + H * E, oCB = oCR + H * H;
+                return new Uint32Array([B, maxT, E, H, V, oUW, oUR, oUB, oRW, oRR, oRB, oCW, oCR, oCB, 0, 0]);
+            }
+
+            // Encodes and submits ONE chunk (forward, output layer, BPTT, weight
+            // gradients, read-back copy) and returns without waiting. cp = a packed
+            // chunk from prepareBatch. o: {bptt, fused, slot}; slot picks which of
+            // the two staging buffers receives the read-back, so the previous
+            // chunk's results can still be read while this one runs.
+            // In the common case (all scored rows fit one output-layer block) this is
+            // ONE command buffer and one compute pass per phase; larger chunks
+            // submit one block at a time exactly like Engine 9.
+            _submitChunk(cp, last, o) {
+                const V = this.V, H = this.H, E = this.E, d = this.device, b = this.b, P = this.maxPositions, lay = this.lay;
+                const q = d.queue;
+                const B = cp.B, maxT = cp.maxT, M = cp.M, SR = B * maxT, S = SR * H;
+                const bptt = Math.max(1, Math.floor((o && o.bptt) || 1));
+                const fused = !!(o && o.fused);
+                const stage = (o && o.slot) ? b.stagingT2 : b.stagingT;
+
+                q.writeBuffer(b.seq, 0, cp.arr);
+                q.writeBuffer(b.uniGP, 0, this._forwardParams(B, maxT));
+                q.writeBuffer(b.uniGB, 0, new Uint32Array([B, maxT, E, H, bptt,
+                    V * E + lay.dUW, V * E + lay.dUR, V * E + lay.dRW, V * E + lay.dRR,
+                    V * E + lay.dCW, V * E + lay.dCR, 0]));
+                q.writeBuffer(b.uniWR, 0, new Uint32Array([SR, H, H, maxT, H, E, S, 0,
+                    lay.dUR, lay.dRR, lay.dCR, B]));
+                q.writeBuffer(b.uniWI, 0, new Uint32Array([SR, H, E, maxT, H, E, S, 1,
+                    lay.dUW, lay.dRW, lay.dCW, B]));
+                q.writeBuffer(b.uniBS, 0, new Uint32Array([SR, H, S, lay.dUB, lay.dRB, lay.dCB, 0, 0]));
+                q.writeBuffer(b.uniSG, 0, new Uint32Array([lay.D, 1, 0, 0]));
+
+                const subs = Math.ceil(M / P);
+                for (let s = 0; s < subs; s++) {
+                    const start = s * P, m = Math.min(P, M - start);
+                    q.writeBuffer(b.idx, 0, cp.idx.subarray(start, start + m));
+                    q.writeBuffer(b.tgt, 0, cp.tg.subarray(start, start + m));
+                    q.writeBuffer(b.uni, 0, new Uint32Array([m, V, H, 0]));
+                    if (!fused) q.writeBuffer(b.uniGG, 0, new Uint32Array([m, H, 0, 0]));
+
+                    const enc = d.createCommandEncoder();
+                    if (s === 0) {
+                        // Per-chunk buffers that kernels only partly write start at zero.
+                        enc.clearBuffer(b.ga, 0, 3 * S * 4);
+                        enc.clearBuffer(b.dEmb, 0, SR * E * 4);
+                        enc.clearBuffer(b.dhFull, 0, S * 4);
+                    }
+                    let pass = enc.beginComputePass();
+                    const run = (name, group, x, y, z) => {
+                        pass.setPipeline(this.pipes[name]);
+                        pass.setBindGroup(0, this.groups[group]);
+                        pass.dispatchWorkgroups(x, y || 1, z || 1);
+                    };
+                    if (s === 0) run("fwd", "fwd", B);
+                    if (fused) {
+                        run("logitsG", "logitsG", Math.ceil(V / 16), Math.ceil(m / 16));
+                        run("softmax", "softmax", m);
+                        run("dhS", "dhS", Math.ceil(H / 16), Math.ceil(m / 16));
+                        run("goF", "goF", Math.ceil(H / 16), Math.ceil(V / 16));
+                    } else {
+                        run("gather", "gather", Math.ceil(m * H / 64));
+                        run("logits", "logits", Math.ceil(V / 16), Math.ceil(m / 16));
+                        run("softmax", "softmax", m);
+                        run("dh", "dh", Math.ceil(H / 16), Math.ceil(m / 16));
+                        run("scatter", "scatter", Math.ceil(m * H / 64));
+                        run("go", "go", Math.ceil(H / 16), Math.ceil(V / 16));
+                        run("gob", "gob", Math.ceil(V / 64));
+                    }
+                    pass.end();
+                    enc.copyBufferToBuffer(b.loss, 0, b.lossAll, start * 4, m * 4);
+
+                    if (s === subs - 1) {
+                        pass = enc.beginComputePass();
+                        if (last) run("sumsq", "sumsq", 1);                 // output-layer norm -> slot 0
+                        run("bwd", "bwd", B);
+                        run("wgrad", "wgradR", Math.ceil(H / 16), Math.ceil(H / 16), 3);
+                        run("wgrad", "wgradI", Math.ceil(E / 16), Math.ceil(H / 16), 3);
+                        run("bias", "bias", Math.ceil(3 * H / 64));
+                        if (last) run("sumsqr", "sumsqr", 1);               // GRU norm -> slot 1
+                        pass.end();
+                        enc.copyBufferToBuffer(b.lossAll, 0, stage, 0, M * 4);
+                        if (last) enc.copyBufferToBuffer(b.sumsq, 0, stage, M * 4, 8);
+                        enc.copyBufferToBuffer(b.dEmb, 0, stage, (M + 2) * 4, SR * E * 4);
+                    }
+                    q.submit([enc.finish()]);
+                }
+                this.stats.submits += subs;
+                return {stage, bytes: (M + 2 + SR * E) * 4, M, B, maxT, SR, last};
+            }
+
+            // After a failure: wait for chunks that were already submitted and release
+            // their staging buffers, so the next batch starts from a clean state.
+            async _drainInflight(list) {
+                for (const it of list) {
+                    try {
+                        await it.stage.mapAsync(GPUMapMode.READ, 0, it.bytes);
+                        it.stage.unmap();
+                    } catch (e) { /* the device may be gone; nothing to release */ }
+                }
+                list.length = 0;
+            }
+
+            // Entry point used by training. The Engine 10 path (prepared batches,
+            // fused kernels, pipelined chunks) is used when `fast` is on (set once the
+            // start-up check passed, or forced with opts.fast); otherwise the Engine 9
+            // implementation below runs unchanged.
+            async trainBatchFull(seqs, opts) {
+                const o = opts || {};
+                const useFast = o.fast !== undefined ? !!o.fast : !!this.fast.enabled;
+                return useFast ? this._trainBatchFast(seqs, o) : this._trainBatchLegacy(seqs, o);
+            }
+
+            // Same contract as _trainBatchLegacy (see its comment) plus:
+            //   opts.prep      a prepareBatch() result for exactly these `seqs`
+            //   opts.fused / opts.pipeline   override the engine's verified flags
+            //   opts.idleWork  called once, right after the last chunk was submitted,
+            //                  i.e. while the GPU is busy: the place for CPU preparation
+            //                  of the NEXT batch
+            //   opts.onChunk   receives dEmb as a view into the read-back buffer: it is
+            //                  only valid during the call (copy what you keep)
+            //   opts.keepSingle  copy loss / dEmb into result.single for one-chunk batches
+            // With pipelining, chunk k+1 is submitted before chunk k is read back, so
+            // the CPU work on chunk k (embedding-gradient accumulation) overlaps the
+            // GPU work on chunk k+1.
+            async _trainBatchFast(seqs, o) {
+                if (!this.weightsLoaded) throw new GpuFailure("validation", "Call uploadOutputWeights() first.");
+                if (!this.gruReady) throw new GpuFailure("validation", "Call uploadGruWeights() first.");
+                await this._ensureBackward();
+                const V = this.V, H = this.H, E = this.E;
+                const B = seqs.length;
+                if (B < 1) throw new GpuFailure("validation", "Empty batch.");
+                const fused = o.fused !== undefined ? !!o.fused : !!this.fast.fused;
+                const pipeline = o.pipeline !== undefined ? !!o.pipeline : !!this.fast.pipeline;
+                if (fused) await this._ensureFast();
+
+                const t0 = now();
+                let prep = o.prep, prepHit = true;
+                if (!(prep && prep.source === seqs && prep.B === B)) { prep = this.prepareBatch(seqs, o); prepHit = false; }
+                const plan = prep.plan, n = prep.chunks.length;
+                this.wantSecondStaging = pipeline;
+                this._ensureRows(plan.maxRows, plan.maxSeqs, true);
+
+                const seqLoss = new Float64Array(B);
+                let M = 0, sumSqOut = 0, sumSqGru = 0, single = null;
+                const chunkInfo = [];
+                const inflight = [];
+                let idleDone = false;
+
+                const consume = async item => {
+                    const w0 = now();
+                    await item.stage.mapAsync(GPUMapMode.READ, 0, item.bytes);
+                    this.stats.waitMs += now() - w0;
+                    try {
+                        this.pool.flushGraveyard();
+                        if (this.errors.length) {
+                            throw new GpuFailure("validation", "WebGPU reported errors: " + this.errors.join(" | "));
+                        }
+                        if (this.deviceLost) {
+                            throw new GpuFailure("device-lost", "The GPU device was lost: " + (this.deviceLost.message || this.deviceLost.reason));
+                        }
+                        const cp = prep.chunks[item.c];
+                        const range = item.stage.getMappedRange(0, item.bytes);
+                        const lossPerRow = new Float32Array(range, 0, item.M);
+                        let r = 0;
+                        for (let k = 0; k < cp.order.length; k++) {
+                            const cnt = cp.counts[k];
+                            let sum = 0;
+                            for (let j = 0; j < cnt; j++) sum += lossPerRow[r++];
+                            seqLoss[cp.order[k]] += sum;
+                        }
+                        M += item.M;
+                        if (item.last) {
+                            const sums = new Float32Array(range, item.M * 4, 2);
+                            sumSqOut = sums[0];
+                            sumSqGru = sums[1];
+                        }
+                        const dEmb = new Float32Array(range, (item.M + 2) * 4, item.SR * E);
+                        if (n === 1 && o.keepSingle) {
+                            single = {dEmb: dEmb.slice(), lossPerRow: lossPerRow.slice(),
+                                dims: {B: item.B, maxT: item.maxT, S: item.SR * H}};
+                        }
+                        if (o.onChunk) {
+                            o.onChunk({order: cp.order, maxT: cp.maxT, dEmb, sequences: cp.order.map(i => seqs[i])});
+                        }
+                        chunkInfo.push({sequences: cp.B, maxT: cp.maxT, rows: cp.rows, scored: item.M});
+                    } finally {
+                        item.stage.unmap();
+                    }
+                };
+
+                try {
+                    for (let c = 0; c < n; c++) {
+                        const item = this._submitChunk(prep.chunks[c], c === n - 1,
+                            {bptt: o.bptt, fused, slot: pipeline ? (c & 1) : 0});
+                        item.c = c;
+                        inflight.push(item);
+                        if (c === n - 1 && o.idleWork && !idleDone) {
+                            idleDone = true;
+                            try { o.idleWork(); } catch (e) { /* preparation of the next batch is best effort */ }
+                        }
+                        while (inflight.length > (pipeline ? 1 : 0)) await consume(inflight.shift());
+                    }
+                    while (inflight.length) await consume(inflight.shift());
+                } catch (error) {
+                    await this._drainInflight(inflight);
+                    throw error;
+                }
+
+                if (!Number.isFinite(sumSqOut) || !Number.isFinite(sumSqGru)) {
+                    throw new GpuFailure("non-finite", "The GPU gradient norm is not finite (NaN or Infinity).");
+                }
+                for (let i = 0; i < B; i++) {
+                    if (!Number.isFinite(seqLoss[i])) throw new GpuFailure("non-finite", "The GPU loss is not finite (NaN or Infinity).");
+                }
+
+                const ms = now() - t0;
+                this.stats.batches++;
+                this.stats.chunks += n;
+                this.stats.rows += plan.rows;
+                this.stats.realTokens += plan.realTokens;
+                this.stats.chunkMs += ms;
+                this.stats.maxChunksInBatch = Math.max(this.stats.maxChunksInBatch, n);
+                this.stats.fastBatches++;
+                if (prepHit) this.stats.prepHits++;
+                if (pipeline && n > 1) this.stats.pipelinedChunks += n;
+                this._noteBatch(plan, ms);
+                this.lastBatch = {sequences: B, chunks: chunkInfo, rows: plan.rows, realTokens: plan.realTokens,
+                    paddingRatio: +plan.paddingRatio.toFixed(4), baselinePaddingRatio: +(plan.baselinePaddingRatio || 0).toFixed(4),
+                    policy: plan.policyName || "off", ms: +ms.toFixed(2), fused, pipeline, prepared: prepHit};
+
+                const lastCp = prep.chunks[n - 1];
+                const lastDims = {B: lastCp.B, maxT: lastCp.maxT, S: lastCp.B * lastCp.maxT * H};
+                const res = {M, seqLoss, sumSqOut, sumSqGru, plan: this.lastBatch, chunks: n, dims: lastDims, single,
+                    fast: {fused, pipeline, prepared: prepHit}};
+                if (o.debug) {
+                    const lay = this.lay, b = this.b, S = lastDims.S;
+                    res.debug = {
+                        gg: await this._readBuffer(b.gg, lay.D * 4),
+                        gO: await this._readBuffer(b.gO, V * H * 4),
+                        gOB: await this._readBuffer(b.gOB, V * 4)
+                    };
+                    if (n === 1) {
+                        res.debug.dhFull = await this._readBuffer(b.dhFull, S * 4);
+                        res.debug.ga = await this._readBuffer(b.ga, 3 * S * 4);
+                    }
+                }
+                return res;
+            }
+
+            // Which batch sizes are SAFE on this device and which one is the knee of the
+            // throughput curve. Pure arithmetic (no GPU needed), so it can run before
+            // training and on machines without WebGPU.
+            //   o.plan          MyAIGPU.planMemory(...) result for the model/device
+            //   o.lengths       input steps (tokens - 1) of every training sequence
+            //   o.datasetSize   number of sequences (default: lengths.length)
+            //   o.maxBatch      upper limit (default 1024)
+            //   o.minUpdatesPerEpoch  keep at least this many optimizer updates per
+            //                   epoch (default 8) so large batches do not starve learning
+            //   o.saturationRows  rows per chunk at which the GPU counts as busy
+            //                   (heuristic, default 8192)
+            // "safe"  = a typical batch (90th-percentile length) is ONE chunk, so there is
+            //           no chunk-splitting overhead, and the longest sequence fits a chunk.
+            // The recommendation is the smallest safe batch whose estimated GPU
+            // occupancy is within 10% of the best safe one (smaller batches learn more
+            // per example, bigger ones only add padding and memory).
+            static recommendBatchSize(o) {
+                const plan = o.plan;
+                const lengths = (o.lengths && o.lengths.length) ? Array.from(o.lengths).sort((a, c) => a - c) : [32];
+                const N = Math.max(1, Math.floor(o.datasetSize || lengths.length));
+                const maxBatch = Math.max(2, Math.floor(o.maxBatch || 1024));
+                const minUpdates = Math.max(1, Math.floor(o.minUpdatesPerEpoch || 8));
+                const sat = Math.max(1, o.saturationRows || 8192);
+                const longest = lengths[lengths.length - 1];
+                const typical = Math.max(1, lengths[Math.min(lengths.length - 1, Math.floor(0.9 * (lengths.length - 1)))]);
+                const perChunk = Math.max(1, Math.min(plan.seqCap, Math.floor(plan.rowCap / typical)));
+                const candidates = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024].filter(c => c <= maxBatch && c <= Math.max(2, N));
+                const table = candidates.map(B => {
+                    const chunks = Math.ceil(B / perChunk);
+                    const rowsPerChunk = Math.min(B, perChunk) * typical;
+                    const updates = Math.ceil(N / B);
+                    return {
+                        batchSize: B, chunks, rowsPerChunk,
+                        chunkMB: +((rowsPerChunk * plan.bytesPerRow) / MB).toFixed(1),
+                        updatesPerEpoch: updates,
+                        occupancy: +Math.min(1, rowsPerChunk / sat).toFixed(3),
+                        safe: chunks === 1 && longest <= plan.rowCap,
+                        enoughUpdates: updates >= minUpdates
+                    };
+                });
+                let pool = table.filter(r => r.safe && r.enoughUpdates);
+                let basis = "safe batch sizes with at least " + minUpdates + " updates per epoch";
+                if (!pool.length) { pool = table.filter(r => r.safe); basis = "safe batch sizes (the dataset is too small for " + minUpdates + " updates per epoch)"; }
+                if (!pool.length) { pool = table.slice(0, 1); basis = "no batch size fits one chunk; using the smallest"; }
+                const best = Math.max(...pool.map(r => r.occupancy));
+                const pick = pool.find(r => r.occupancy >= 0.9 * best) || pool[0];
+                const safeMax = table.filter(r => r.safe).map(r => r.batchSize).pop() || null;
+                return {
+                    recommended: pick ? pick.batchSize : 2,
+                    largestSafe: safeMax,
+                    basis,
+                    typicalLength: typical, longestSequence: longest, datasetSize: N,
+                    rowCap: plan.rowCap, sequencesPerChunkAtTypicalLength: perChunk,
+                    table
+                };
             }
 
             // Everything about GPU memory: device limits, the plan, every allocated
@@ -2242,8 +3056,12 @@
                     buffers,
                     pool: this.pool.report(),
                     totals: {...st, avgChunksPerBatch: st.batches ? +(st.chunks / st.batches).toFixed(3) : 0,
-                        paddingRatio: st.rows ? +(1 - st.realTokens / st.rows).toFixed(4) : 0},
+                        paddingRatio: st.rows ? +(1 - st.realTokens / st.rows).toFixed(4) : 0,
+                        paddingRatioWithoutSplitting: st.baselineRows ? +(1 - st.realTokens / st.baselineRows).toFixed(4) : 0,
+                        paddedRowsSaved: Math.max(0, (st.baselineRows || 0) - st.rows),
+                        paddingPolicy: this.padTuner ? this.padTuner.summary() : null},
                     lastBatch: this.lastBatch,
+                    fast: {...this.fast}, stagingCopies: this.stagingCopies,
                     deviceLost: this.deviceLost ? String(this.deviceLost.message || this.deviceLost.reason) : null
                 };
             }
@@ -2270,9 +3088,9 @@
         }
 
         return {
-            MyAIGPU, GpuFailure, GpuBufferPool, classifyGpuError, WGSL, PAD, BOS,
+            MyAIGPU, GpuFailure, GpuBufferPool, PaddingTuner, DEFAULT_PADDING_CANDIDATES, classifyGpuError, WGSL, PAD, BOS,
             cpuOutputLayerReference, cpuGRUForward,
-            packMaskedPositions, scatterDhOut, compareArrays
+            packMaskedPositions, scatterDhOut, compareArrays, seqPack, packChunk
         };
     })();
 
@@ -2380,6 +3198,12 @@
             this.debugLogs = false;
 
             this._parseCache = new Map();
+            // Engine 10 caches / history
+            this._datasetCache = new Map();
+            this._datasetCacheStats = {hits: 0, misses: 0, entries: 0, tokens: 0};
+            this._vocabFingerprints = new WeakMap();
+            this._lastDatasetPrep = null;
+            this._perfHistory = null;
             this._flatCache = new WeakMap();
             this._validModels = new WeakSet();
             this._validVocabs = new WeakSet();
@@ -2461,7 +3285,25 @@
                 gpuChunkRows: 0,
                 gpuChunkSequences: 0,
                 gpuSortChunksByLength: true,
-                gpuMinVocabulary: 1000
+                //   Padding-aware sub-batching (Engine 10.1). Splits a length-sorted
+                //   batch into chunks of similar length (same gradients, fewer padded
+                //   rows). gpuPaddingPolicy: "auto" (measure and keep the faster
+                //   policy), "off" (Engine 9/10 chunking), "aggressive", or a number
+                //   (= price of one extra chunk, in padded rows).
+                gpuPaddingPolicy: "auto",
+                gpuMaxChunksPerBatch: 8,
+                //   batchLayout "length-pooled" (see createBatchLayout): batches of
+                //   similar length drawn from random pools of batchPoolFactor batches.
+                batchPoolFactor: 16,
+                gpuMinVocabulary: 1000,
+                // Engine 10 performance switches. Set the first four to false (and keep
+                // batchLayout "random", autoBatchSize false) to run exactly like Engine 9.
+                gpuFusedKernels: true,    // fused output-layer kernels (verified at start-up)
+                gpuPipeline: true,        // submit chunk k+1 before reading back chunk k
+                precomputeBatches: true,  // packed upload arrays, prefetch of the next batch
+                datasetCache: true,       // tokenize an unchanged dataset only once
+                batchLayout: "random",    // or "length-bucketed" / "length-pooled" (see createBatchLayout)
+                autoBatchSize: false      // true: use the recommended batch size (GPU runs)
             };
 
             // Test hook: a function(opts) -> Promise<engine> replacing MyAIGPU.create.
@@ -3034,6 +3876,40 @@
                             LENGTH: {type: Scratch.ArgumentType.NUMBER, defaultValue: 60},
                             BUDGET: {type: Scratch.ArgumentType.NUMBER, defaultValue: 256}
                         }
+                    },
+                    {
+                        opcode: "gpuBatchAdvice",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "recommend training batch size: model [MODEL] vocabulary [VOCAB] dataset [DATASET] time it on this GPU (1 = yes, 0 = estimate only) [MEASURE]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: ""},
+                            VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: ""},
+                            DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: ""},
+                            MEASURE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}
+                        }
+                    },
+                    {
+                        opcode: "performanceBenchmark",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "performance benchmark: examples [EXAMPLES] epochs [EPOCHS] batch size [BATCH] vocabulary [VOCABSIZE] allowed slowdown % [TOLERANCE] earlier result to compare with (blank = last stored) [BASELINE]",
+                        arguments: {
+                            EXAMPLES: {type: Scratch.ArgumentType.NUMBER, defaultValue: 64},
+                            EPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 2},
+                            BATCH: {type: Scratch.ArgumentType.NUMBER, defaultValue: 32},
+                            VOCABSIZE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1500},
+                            TOLERANCE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 10},
+                            BASELINE: {type: Scratch.ArgumentType.STRING, defaultValue: ""}
+                        }
+                    },
+                    {
+                        opcode: "enginePerformanceInfo",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "engine performance settings and cache status"
+                    },
+                    {
+                        opcode: "clearEngineCaches",
+                        blockType: Scratch.BlockType.COMMAND,
+                        text: "clear engine caches (prepared datasets and parsed JSON)"
                     }
                 ]
             };
@@ -3049,7 +3925,7 @@
         parseJSON(value, name) {
             const cacheable = typeof value === "string" && value.length > 256 &&
                 (name === "Sequence model" || name === "Vocabulary" ||
-                    name === "Embedding table");
+                    name === "Embedding table" || name === "Training dataset" || name === "Validation dataset");
 
             if (cacheable) {
                 const cached = this._parseCache.get(name);
@@ -5571,7 +6447,204 @@
         // {prompt:"user: hi. gef:", response:"hello!"}. An explicit numeric
         // `responseStart` on a {tokens}/{text} item overrides auto-detection.
         // Multi-turn text trains every "gef :" turn, up to the next "user :".
+        // --------------------------------------------------
+        // Engine 10: dataset preprocessing cache
+        // --------------------------------------------------
+
+        // Two 32-bit hashes (FNV-1a and a multiplicative mix) over everything that
+        // can change the prepared sequences. Much cheaper than tokenizing, and
+        // 64 bits plus the length make an accidental collision negligible.
+        datasetFingerprint(dataset) {
+            let h1 = 0x811c9dc5 | 0, h2 = 0x2545f491 | 0;
+            const mix = c => {
+                h1 = Math.imul(h1 ^ c, 16777619);
+                h2 = Math.imul(h2 ^ (c + 0x9e3779b9), 0x85ebca6b);
+                h2 ^= h2 >>> 13;
+            };
+            const str = s => { for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i)); mix(0x10001); };
+            const ids = a => { for (let i = 0; i < a.length; i++) mix(a[i] | 0); mix(0x10002); };
+            for (let i = 0; i < dataset.length; i++) {
+                const s = dataset[i];
+                if (Array.isArray(s)) { mix(1); ids(s); continue; }
+                if (!s || typeof s !== "object") { mix(9); continue; }
+                mix(2);
+                if (typeof s.prompt === "string") { mix(3); str(s.prompt); }
+                if (typeof s.response === "string") { mix(4); str(s.response); }
+                if (Array.isArray(s.tokens)) { mix(5); ids(s.tokens); }
+                if (typeof s.text === "string") { mix(6); str(s.text); }
+                if (s.responseStart !== undefined) { mix(7); mix(Number(s.responseStart) | 0); }
+            }
+            return dataset.length + ":" + (h1 >>> 0).toString(36) + ":" + (h2 >>> 0).toString(36);
+        }
+
+        vocabularyFingerprint(vocabulary) {
+            let fp = this._vocabFingerprints.get(vocabulary);
+            if (fp && fp.n === vocabulary.tokens.length) return fp.key;
+            let h1 = 0x811c9dc5 | 0, h2 = 0x2545f491 | 0;
+            for (const token of vocabulary.tokens) {
+                for (let i = 0; i < token.length; i++) {
+                    const c = token.charCodeAt(i);
+                    h1 = Math.imul(h1 ^ c, 16777619);
+                    h2 = Math.imul(h2 ^ (c + 0x9e3779b9), 0x85ebca6b);
+                    h2 ^= h2 >>> 13;
+                }
+                h1 = Math.imul(h1 ^ 0x10001, 16777619);
+            }
+            const key = vocabulary.tokens.length + ":" + (h1 >>> 0).toString(36) + ":" + (h2 >>> 0).toString(36);
+            this._vocabFingerprints.set(vocabulary, {n: vocabulary.tokens.length, key});
+            return key;
+        }
+
+        clearDatasetCache() {
+            this._datasetCache.clear();
+            this._datasetCacheStats.entries = 0;
+            this._datasetCacheStats.tokens = 0;
+        }
+
+        // Returns the prepared sequences for (dataset, vocabulary, speaker). The
+        // result is shared between calls and must be treated as read-only (training,
+        // evaluation and the GPU packing only ever read it).
         prepareSequenceDataset(dataset, vocabulary, model) {
+            const defaults = this.trainingDefaults || {};
+            const stats = this._datasetCacheStats;
+            if (defaults.datasetCache === false || !Array.isArray(dataset) || dataset.length === 0 ||
+                !vocabulary || !model) {
+                const t0 = now();
+                const out = this._prepareSequenceDatasetUncached(dataset, vocabulary, model);
+                this._lastDatasetPrep = {cache: "off", hit: false, ms: now() - t0, examples: out.length};
+                return out;
+            }
+
+            const t0 = now();
+            // Same checks as the uncached path, so a cache hit can never accept a
+            // vocabulary the model does not match.
+            this.validateVocabulary(vocabulary);
+            if (vocabulary.tokens.length !== model.vocabularySize) {
+                throw new Error("The training vocabulary size does not match the model. Update the model first.");
+            }
+            for (let i = 0; i < vocabulary.tokens.length; i++) {
+                if (vocabulary.tokens[i] !== model.tokens[i]) {
+                    throw new Error("Training vocabulary order does not match the model token IDs.");
+                }
+            }
+
+            const speaker = (model.identity && typeof model.identity.name === "string") ? model.identity.name : "";
+            const key = this.datasetFingerprint(dataset) + "|" + this.vocabularyFingerprint(vocabulary) + "|" + speaker;
+            const hit = this._datasetCache.get(key);
+            if (hit) {
+                this._datasetCache.delete(key);        // refresh LRU position
+                this._datasetCache.set(key, hit);
+                stats.hits++;
+                this._lastDatasetPrep = {cache: "on", hit: true, ms: now() - t0, examples: hit.sequences.length};
+                return hit.sequences;
+            }
+
+            const sequences = this._prepareSequenceDatasetUncached(dataset, vocabulary, model);
+            let tokens = 0;
+            for (const s of sequences) tokens += s.tokens.length;
+            stats.misses++;
+            this._datasetCache.set(key, {sequences, tokens});
+            // Keep at most 6 datasets and about 4 million tokens.
+            let total = 0;
+            for (const e of this._datasetCache.values()) total += e.tokens;
+            while (this._datasetCache.size > 6 || (total > 4e6 && this._datasetCache.size > 1)) {
+                const oldest = this._datasetCache.keys().next().value;
+                total -= this._datasetCache.get(oldest).tokens;
+                this._datasetCache.delete(oldest);
+            }
+            stats.entries = this._datasetCache.size;
+            stats.tokens = total;
+            this._lastDatasetPrep = {cache: "on", hit: false, ms: now() - t0, examples: sequences.length};
+            return sequences;
+        }
+
+        // --------------------------------------------------
+        // Engine 10: batch layouts
+        // --------------------------------------------------
+
+        // Decides which sequences form each mini-batch and in which order they come.
+        //   "random" (default): a fresh shuffle every epoch, exactly Engine 9 (same
+        //     random numbers, same batches).
+        //   "length-bucketed": sequences of similar length share a batch, built once
+        //     (batches keep the same members every epoch; their ORDER is shuffled each
+        //     epoch, the shortest leftover batch comes last). Less padding and fewer
+        //     chunks, and the packed GPU upload arrays can be reused across epochs.
+        //     It changes which sequences are averaged together, so compare validation
+        //     loss before adopting it.
+        //   "length-pooled": every epoch the shuffled sequences are cut into pools of
+        //     poolFactor batches; inside a pool they are sorted by length and cut into
+        //     batches, then ALL batches are shuffled. Batches hold similar lengths
+        //     (little padding) but their members change every epoch, so the grouping
+        //     bias of "length-bucketed" is much smaller. It still changes which
+        //     sequences share an update: compare validation loss before adopting it.
+        createBatchLayout(kind, sequences, batchSize, random, poolFactor) {
+            const N = sequences.length;
+            const all = () => sequences.map((_, index) => index);
+            if (kind === "length-pooled" && batchSize >= 2 && N > batchSize) {
+                const pool = Math.max(1, Math.floor(poolFactor || 16)) * batchSize;
+                let current = [];
+                return {
+                    kind: "length-pooled", preps: new Map(), prepBytes: 0,
+                    nextOrder: () => {
+                        const idx = this.shuffleArray(all(), random);
+                        const full = [], partial = [];
+                        for (let p = 0; p < N; p += pool) {
+                            const slice = idx.slice(p, p + pool);
+                            slice.sort((a, c) => sequences[c].tokens.length - sequences[a].tokens.length);   // stable
+                            for (let b = 0; b < slice.length; b += batchSize) {
+                                const batch = slice.slice(b, b + batchSize);
+                                (batch.length === batchSize ? full : partial).push(batch);
+                            }
+                        }
+                        this.shuffleArray(full, random);
+                        current = full.concat(partial);                  // the short batch stays last
+                        const order = [];
+                        for (const batch of current) for (const j of batch) order.push(j);
+                        return order;
+                    },
+                    idOf: () => null,
+                    groupAt: bi => current[bi].map(j => sequences[j])
+                };
+            }
+            if (kind !== "length-bucketed" || batchSize < 2 || N <= batchSize) {
+                return {
+                    kind: "random", preps: new Map(), prepBytes: 0,
+                    nextOrder: () => this.shuffleArray(all(), random),
+                    idOf: () => null,
+                    groupAt: (bi, order) => {
+                        const group = [];
+                        for (let k = bi * batchSize; k < Math.min(order.length, (bi + 1) * batchSize); k++) group.push(sequences[order[k]]);
+                        return group;
+                    }
+                };
+            }
+            const full = Math.floor(N / batchSize);
+            let batches = null, groups = null, epochIds = null;
+            const build = () => {
+                const idx = this.shuffleArray(all(), random);        // random tie-breaking
+                idx.sort((a, c) => sequences[c].tokens.length - sequences[a].tokens.length);   // stable
+                batches = []; groups = [];
+                for (let i = 0; i < full; i++) batches.push(idx.slice(i * batchSize, (i + 1) * batchSize));
+                if (full * batchSize < N) batches.push(idx.slice(full * batchSize));
+                for (const b of batches) groups.push(b.map(j => sequences[j]));
+            };
+            return {
+                kind: "length-bucketed", preps: new Map(), prepBytes: 0,
+                nextOrder: () => {
+                    if (!batches) build();
+                    const ids = this.shuffleArray(Array.from({length: full}, (_, i) => i), random);
+                    if (batches.length > full) ids.push(full);
+                    epochIds = ids;
+                    const order = [];
+                    for (const id of ids) for (const j of batches[id]) order.push(j);
+                    return order;
+                },
+                idOf: bi => epochIds[bi],
+                groupAt: bi => groups[epochIds[bi]]
+            };
+        }
+
+        _prepareSequenceDatasetUncached(dataset, vocabulary, model) {
             this.validateVocabulary(vocabulary);
 
             if (!Array.isArray(dataset) || dataset.length === 0) {
@@ -6736,7 +7809,8 @@
             try {
                 const create = this.gpuFactory || (o => MyAIGPUKit.MyAIGPU.create(o));
                 const budgetMB = Number.isFinite(defaults.gpuMemoryBudgetMB) ? defaults.gpuMemoryBudgetMB : 256;
-                const gpu = await create({V, H, maxPositions: 4096, memoryBudgetMB: budgetMB, log: () => {}});
+                const gpu = await create({V, H, maxPositions: 4096, memoryBudgetMB: budgetMB, log: () => {},
+                    pipeline: defaults.gpuPipeline !== false});
                 return {
                     gpu, V, H,
                     evalOK: !!wantEval, evalChecked: false,
@@ -7124,7 +8198,7 @@
                     gpu.clearAllGradients();
                     const emb = new Map();
                     const res = await gpu.trainBatchFull(probe, {
-                        bptt: bpttLength, debug: true, sortByLength: false, ...extra,
+                        bptt: bpttLength, debug: true, sortByLength: false, fast: false, ...extra,
                         onChunk: info => {
                             for (let k = 0; k < info.order.length; k++) {
                                 const tokens = probe[info.order[k]].tokens, T = tokens.length - 1;
@@ -7204,6 +8278,7 @@
                     const sEmb = flat(split.emb);
                     const eC1 = MyAIGPUKit.compareArrays("chunked GRU gradients", split.res.debug.gg, whole.res.debug.gg, 1e-4);
                     const eC2 = MyAIGPUKit.compareArrays("chunked output gradients", split.res.debug.gO, whole.res.debug.gO, 1e-4);
+                    const eC2b = MyAIGPUKit.compareArrays("chunked output bias gradients", split.res.debug.gOB, whole.res.debug.gOB, 1e-4);
                     const eC3 = sEmb.keys.join() === wholeEmb.keys.join()
                         ? MyAIGPUKit.compareArrays("chunked embedding gradients", sEmb.vals, wholeEmb.vals, 1e-4)
                         : {pass: false, normalised: "row sets differ"};
@@ -7211,15 +8286,125 @@
                     const normWhole = Math.sqrt(whole.res.sumSqOut + whole.res.sumSqGru);
                     const normSplit = Math.sqrt(split.res.sumSqOut + split.res.sumSqGru);
                     const normOK = Math.abs(normSplit - normWhole) <= 1e-4 * Math.max(normWhole, 1e-12);
-                    if (split.res.chunks < 2 || !(eC1.pass && eC2.pass && eC3.pass && eC4.pass && normOK)) {
+                    if (split.res.chunks < 2 || !(eC1.pass && eC2.pass && eC2b.pass && eC3.pass && eC4.pass && normOK)) {
                         console.log("GPU backward chunk check FAILED (" + split.res.chunks + " chunks; GRU " + eC1.normalised +
-                            ", output " + eC2.normalised + ", embeddings " + eC3.normalised + ", loss " + eC4.normalised +
+                            ", output " + eC2.normalised + ", output bias " + eC2b.normalised +
+                            ", embeddings " + eC3.normalised + ", loss " + eC4.normalised +
                             "). Chunked gradients must equal unchunked gradients; using the CPU backward pass instead.");
                         return false;
                     }
                     chunkNote = "chunked (" + split.res.chunks + " chunks) matches unchunked to " +
-                        Math.max(eC1.normalised, eC2.normalised).toExponential(1);
+                        Math.max(eC1.normalised, eC2.normalised, eC2b.normalised).toExponential(1);
+
+                    // (2b) padding-aware sub-batching: same sequences, grouped by length
+                    // into chunks of different heights. Must give the same gradients too;
+                    // if it does not, only this optimisation is switched off.
+                    if (ctx.chunkOpts && ctx.chunkOpts.paddingPolicy && ctx.chunkOpts.paddingPolicy !== "off") {
+                        const lensP = probe.map(q => q.tokens.length - 1);
+                        if (Math.max(...lensP) === Math.min(...lensP)) {
+                            chunkNote += "; padding-aware split not exercised (probe lengths are equal)";
+                        } else {
+                            const pad = await run({sortByLength: true, chunkOverheadRows: 0, maxChunksPerBatch: 64});
+                            const pEmb = flat(pad.emb);
+                            const parts = [
+                                MyAIGPUKit.compareArrays("padding-aware GRU gradients", pad.res.debug.gg, whole.res.debug.gg, 1e-4),
+                                MyAIGPUKit.compareArrays("padding-aware output gradients", pad.res.debug.gO, whole.res.debug.gO, 1e-4),
+                                MyAIGPUKit.compareArrays("padding-aware output bias gradients", pad.res.debug.gOB, whole.res.debug.gOB, 1e-4),
+                                MyAIGPUKit.compareArrays("padding-aware losses", pad.res.seqLoss, whole.res.seqLoss, 1e-4),
+                                pEmb.keys.join() === wholeEmb.keys.join()
+                                    ? MyAIGPUKit.compareArrays("padding-aware embedding gradients", pEmb.vals, wholeEmb.vals, 1e-4)
+                                    : {pass: false, normalised: Infinity}
+                            ];
+                            const nP = Math.sqrt(pad.res.sumSqOut + pad.res.sumSqGru);
+                            const nOK = Math.abs(nP - normWhole) <= 1e-4 * Math.max(normWhole, 1e-12);
+                            if (pad.res.chunks < 2 || !parts.every(x => x.pass) || !nOK) {
+                                ctx.chunkOpts.paddingPolicy = "off";
+                                ctx.chunkOpts.chunkOverheadRows = undefined;
+                                console.log("Padding-aware sub-batching switched off: " + pad.res.chunks +
+                                    " length-sorted chunks did not reproduce the unchunked gradients (worst " +
+                                    Math.max(...parts.map(x => Number(x.normalised) || 0)).toExponential(1) + ").");
+                            } else {
+                                chunkNote += "; padding-aware split (" + pad.res.chunks + " chunks) matches to " +
+                                    Math.max(...parts.map(x => Number(x.normalised) || 0)).toExponential(1);
+                            }
+                        }
+                    }
                 }
+                // (4) Engine 10 fast path: prepared batches, fused kernels, pipelined
+                // chunks. Each part must reproduce the Engine 9 results; whatever does
+                // not is switched off and the Engine 9 code keeps running.
+                {
+                    const want = ctx.fastRequest || {};
+                    gpu.fast = {enabled: false, fused: false, pipeline: false, precompute: false, reason: null};
+                    if (want.fused || want.pipeline || want.precompute) {
+                        const tolSame = 2e-5;
+                        const compareRuns = (got, ref, tol) => {
+                            const parts = [
+                                MyAIGPUKit.compareArrays("GRU gradients", got.res.debug.gg, ref.res.debug.gg, tol),
+                                MyAIGPUKit.compareArrays("output gradients", got.res.debug.gO, ref.res.debug.gO, tol),
+                                MyAIGPUKit.compareArrays("output bias gradients", got.res.debug.gOB, ref.res.debug.gOB, tol),
+                                MyAIGPUKit.compareArrays("losses", got.res.seqLoss, ref.res.seqLoss, tol)
+                            ];
+                            const ge = flat(got.emb), re = flat(ref.emb);
+                            parts.push(ge.keys.join() === re.keys.join()
+                                ? MyAIGPUKit.compareArrays("embedding gradients", ge.vals, re.vals, tol)
+                                : {pass: false, normalised: Infinity});
+                            const normOK = Math.abs(got.res.sumSqOut - ref.res.sumSqOut) <= tol * Math.max(ref.res.sumSqOut, 1e-12) &&
+                                Math.abs(got.res.sumSqGru - ref.res.sumSqGru) <= tol * Math.max(ref.res.sumSqGru, 1e-12);
+                            let worst = 0;
+                            for (const x of parts) worst = Math.max(worst, Number(x.normalised) || 0);
+                            return {pass: parts.every(x => x.pass) && normOK, worst, chunks: got.res.chunks};
+                        };
+                        const notes = [];
+                        let worstSeen = 0;
+                        try {
+                            const A = compareRuns(await run({fast: true, fused: false, pipeline: false}), whole, tolSame);
+                            worstSeen = Math.max(worstSeen, A.worst);
+                            if (!A.pass) throw new Error("the prepared-batch path differs from Engine 9 (" + A.worst.toExponential(1) + ")");
+                            gpu.fast.enabled = true;
+                            gpu.fast.precompute = !!want.precompute;
+
+                            if (want.fused) {
+                                try {
+                                    await gpu._ensureFast();
+                                    const B = compareRuns(await run({fast: true, fused: true, pipeline: false}), whole, tolSame);
+                                    worstSeen = Math.max(worstSeen, B.worst);
+                                    if (B.pass) gpu.fast.fused = true;
+                                    else notes.push("fused kernels switched off: they differ from the Engine 9 kernels (" + B.worst.toExponential(1) + ")");
+                                } catch (e) {
+                                    notes.push("fused kernels unavailable: " + String(e && e.message ? e.message : e).split("\n")[0]);
+                                }
+                            }
+                            if (want.pipeline) {
+                                if (probe.length < 2) {
+                                    notes.push("pipelined chunks not enabled: the check needs at least two probe sequences");
+                                } else {
+                                    const per = Math.max(1, Math.floor(probe.length / 3));
+                                    const refSplit = await run({maxChunkSequences: per});
+                                    const got = await run({fast: true, fused: gpu.fast.fused, pipeline: true, maxChunkSequences: per});
+                                    const C = compareRuns(got, refSplit, tolSame);
+                                    worstSeen = Math.max(worstSeen, C.worst);
+                                    if (C.pass && C.chunks >= 2) gpu.fast.pipeline = true;
+                                    else notes.push("pipelined chunks switched off: " + (C.chunks < 2
+                                        ? "the probe batch did not split into two chunks"
+                                        : "results differ from Engine 9 (" + C.worst.toExponential(1) + ")"));
+                                }
+                            }
+                            gpu.fast.reason = notes.length ? notes.join("; ") : null;
+                            console.log("GPU fast path (Engine 10): prepared batches " + (gpu.fast.precompute ? "ON" : "off") +
+                                ", fused kernels " + (gpu.fast.fused ? "ON" : "off") +
+                                ", pipelined chunks " + (gpu.fast.pipeline ? "ON" : "off") +
+                                "; matches Engine 9 to " + worstSeen.toExponential(1) + (notes.length ? ". " + notes.join(". ") : "") + ".");
+                        } catch (error) {
+                            const info = MyAIGPUKit.classifyGpuError(error);
+                            gpu.fast = {enabled: false, fused: false, pipeline: false, precompute: false,
+                                reason: info.code + ": " + info.message};
+                            try { gpu.clearAllGradients(); } catch (e) { /* ignore */ }
+                            console.log("GPU fast path disabled (" + info.code + "): " + info.message + " Using the Engine 9 GPU path.");
+                        }
+                    }
+                }
+
                 console.log("GPU backward self-check passed: GPU vs CPU " + eDense.normalised.toExponential(1) +
                     " (GRU gradients); " + chunkNote + ".");
                 return true;
@@ -7239,7 +8424,7 @@
         // whole batch. If anything fails, the partial embedding sums are discarded
         // before the error is passed on.
         // Returns the sum over the batch of each sequence's mean loss.
-        async trainBatchGPUFull(f, batch, bpttLength, s, clock, ctx) {
+        async trainBatchGPUFull(f, batch, bpttLength, s, clock, ctx, hooks) {
             const E = f.E;
             const prof = s.prof;
             const gEmb = s.gEmb;
@@ -7250,8 +8435,11 @@
             try {
                 res = await ctx.gpu.trainBatchFull(batch, {
                     bptt: bpttLength,
+                    prep: hooks && hooks.prep, idleWork: hooks && hooks.idleWork,
                     maxChunkRows: co.maxChunkRows, maxChunkSequences: co.maxChunkSequences,
                     sortByLength: co.sortByLength, allowChunking: co.allowChunking,
+                    paddingPolicy: co.paddingPolicy, chunkOverheadRows: co.chunkOverheadRows,
+                    maxChunksPerBatch: co.maxChunksPerBatch,
                     onChunk: info => {
                         for (let k = 0; k < info.order.length; k++) {
                             const tokens = batch[info.order[k]].tokens, T = tokens.length - 1;
@@ -7426,11 +8614,11 @@
         // One mini-batch with the output layer on the GPU. Gradients accumulate in
         // `s` exactly like the CPU path; the caller then calls flushBatch().
         // Returns the sum over the batch of each sequence's mean loss.
-        async trainBatchGPU(f, batch, bpttLength, s, clock, ctx) {
+        async trainBatchGPU(f, batch, bpttLength, s, clock, ctx, hooks) {
             if (ctx.abandoned) return this.trainBatchCPU(f, batch, bpttLength, s, clock);
             if (ctx.gruResident) {
                 try {
-                    return await this.trainBatchGPUFull(f, batch, bpttLength, s, clock, ctx);
+                    return await this.trainBatchGPUFull(f, batch, bpttLength, s, clock, ctx, hooks);
                 } catch (error) {
                     await this.gpuDemoteBackward(f, s, ctx, error);
                     if (ctx.abandoned) return this.trainBatchCPU(f, batch, bpttLength, s, clock);
@@ -7560,6 +8748,7 @@
             const sessionStart = now();
             const opts = options || {};
             const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
+            const datasetPrep = {...this._lastDatasetPrep};
 
             // Optional fixed validation set: never trained on, only measured.
             const validationSequences = (Array.isArray(opts.validation) && opts.validation.length > 0)
@@ -7613,7 +8802,21 @@
             const keepBestCheckpoint = !!pick("keepBestCheckpoint", false);
 
             // Mini-batch size and optional sampled softmax (see trainingDefaults).
-            const batchSize = Math.max(1, Math.floor(Number(pick("batchSize", 1)) || 1));
+            let batchSize = Math.max(1, Math.floor(Number(pick("batchSize", 1)) || 1));
+            let batchAdvice = null;
+            if (pick("autoBatchSize", false) === true && gpuCtx && gpuCtx.wantTrain) {
+                try {
+                    batchAdvice = this.recommendBatchSizeNow(model, sequences, gpuCtx.gpu);
+                    if (batchAdvice.recommended >= 2) {
+                        console.log("Batch size: using the recommended " + batchAdvice.recommended + " instead of " + batchSize +
+                            " (" + batchAdvice.basis + "; typical sequence " + batchAdvice.typicalLength + " steps; largest safe batch " +
+                            batchAdvice.largestSafe + ").");
+                        batchSize = batchAdvice.recommended;
+                    }
+                } catch (e) {
+                    console.log("Batch size recommendation skipped: " + (e && e.message ? e.message : e));
+                }
+            }
             const negativesWanted = Math.max(0, Math.floor(Number(pick("sampledSoftmaxNegatives", 0)) || 0));
             const useSampled = negativesWanted > 0 && (model.vocabularySize - 2) > 2 * negativesWanted;
 
@@ -7664,7 +8867,14 @@
                         maxChunkRows: Number(pick("gpuChunkRows")) || 0,
                         maxChunkSequences: Number(pick("gpuChunkSequences")) || 0,
                         sortByLength: pick("gpuSortChunksByLength") !== false,
-                        allowChunking: pick("gpuChunking") !== false
+                        allowChunking: pick("gpuChunking") !== false,
+                        paddingPolicy: pick("gpuPaddingPolicy") === undefined ? "auto" : pick("gpuPaddingPolicy"),
+                        maxChunksPerBatch: Math.max(1, Math.floor(Number(pick("gpuMaxChunksPerBatch")) || 8))
+                    };
+                    gpuCtx.fastRequest = {
+                        fused: pick("gpuFusedKernels") !== false,
+                        pipeline: pick("gpuPipeline") !== false,
+                        precompute: pick("precomputeBatches") !== false
                     };
                     const wantBackward = opts.gpuBackward !== undefined
                         ? !!opts.gpuBackward : defaultsNow.gpuBackward !== false;
@@ -7790,6 +9000,10 @@
                 : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
 
             let lastRate = learningRate;
+            const layout = this.createBatchLayout(String(pick("batchLayout", "random")), sequences, batchSize, shuffleRandom,
+                Number(pick("batchPoolFactor", 16)));
+            if (layout.kind !== "random") console.log("Batch layout: " + layout.kind + " (batches keep the same members every epoch; their order is shuffled).");
+            const PREP_CACHE_BYTES = 96 * 1024 * 1024;
 
             for (let epoch = 0; epoch < epochs; epoch++) {
                 let updateLoss = 0;
@@ -7798,7 +9012,7 @@
 
                 // Fresh random order every epoch (Fisher-Yates).
                 // For reproducible benchmarks pass this.seededRandom(seed) here.
-                const order = this.shuffleArray(sequences.map((_, index) => index), shuffleRandom);
+                const order = layout.nextOrder();
 
                 let inBatch = 0;
 
@@ -7806,16 +9020,49 @@
                 // call, then the GRU backward passes. (The CPU loop below is
                 // skipped by iterating over an empty list.)
                 if (gpuTrain) {
-                    for (let start = 0; start < order.length; start += batchSize) {
-                        const group = [];
-                        for (let k = start; k < Math.min(order.length, start + batchSize); k++) {
-                            group.push(sequences[order[k]]);
+                    const batchCount = Math.ceil(order.length / batchSize);
+                    const fastOn = () => !!(gpuCtx.gruResident && gpuCtx.gpu.fast && gpuCtx.gpu.fast.enabled &&
+                        gpuCtx.gpu.fast.precompute);
+                    // Packed upload arrays + chunk plan of a batch. A bucketed layout
+                    // repeats its batches every epoch, so those are kept (up to 96 MB).
+                    const prepFor = (bi, group) => {
+                        const id = layout.idOf(bi);
+                        if (id !== null && id !== undefined) {
+                            const hit = layout.preps.get(id);
+                            if (hit && hit.source === group) return hit;
+                        }
+                        const made = gpuCtx.gpu.prepareBatch(group, gpuCtx.chunkOpts);
+                        if (id !== null && id !== undefined && layout.prepBytes + made.bytes <= PREP_CACHE_BYTES) {
+                            layout.preps.set(id, made);
+                            layout.prepBytes += made.bytes;
+                        }
+                        return made;
+                    };
+                    let ahead = null;   // the next batch, prepared while the GPU was busy
+                    for (let bi = 0; bi < batchCount; bi++) {
+                        let group, prep = null;
+                        if (ahead && ahead.bi === bi) { group = ahead.group; prep = ahead.prep; }
+                        else group = layout.groupAt(bi, order);
+                        ahead = null;
+
+                        const hooks = {};
+                        if (fastOn()) {
+                            if (!prep) { try { prep = prepFor(bi, group); } catch (e) { prep = null; } }
+                            hooks.prep = prep;
+                            hooks.idleWork = () => {
+                                const nb = bi + 1;
+                                if (nb >= batchCount) return;
+                                try {
+                                    const g = layout.groupAt(nb, order);
+                                    ahead = {bi: nb, group: g, prep: prepFor(nb, g)};
+                                } catch (e) { ahead = null; }
+                            };
                         }
 
                         lastRate = this.learningRateAt(
                             updateNumber++, totalUpdates, learningRate, scheduleName, warmupSteps, minFraction
                         );
-                        updateLoss += await this.trainBatchGPU(flat, group, bpttLength, state, clock, gpuCtx);
+                        updateLoss += await this.trainBatchGPU(flat, group, bpttLength, state, clock, gpuCtx, hooks);
                         for (const g of group) tokensTrained += g.targetCount;
                         this.flushBatch(flat, state, lastRate);
                         await this.maybeYield(clock);
@@ -8057,6 +9304,23 @@
                         memory
                     };
                 })() : null,
+                performance: (() => {
+                    const wall = timings && timings.training ? Number(timings.training.wallMs) : 0;
+                    const gpuRef = gpuCtx && gpuCtx.gpu ? gpuCtx.gpu : null;
+                    const waitMs = gpuRef && gpuRef.stats ? gpuRef.stats.waitMs : 0;
+                    return {
+                        engineVersion: ENGINE_VERSION,
+                        batchSize,
+                        batchLayout: layout.kind,
+                        datasetPreparation: datasetPrep,
+                        gpuFastPath: gpuRef && gpuRef.fast ? {...gpuRef.fast} : null,
+                        gpuWaitMs: Math.round(waitMs),
+                        gpuWaitShare: wall > 0 ? +(waitMs / wall).toFixed(3) : null,
+                        gpuPreparedBatches: gpuRef && gpuRef.stats ? gpuRef.stats.prepHits : 0,
+                        gpuPipelinedChunks: gpuRef && gpuRef.stats ? gpuRef.stats.pipelinedChunks : 0,
+                        batchAdvice
+                    };
+                })(),
                 lrSchedule: scheduleName,
                 warmupSteps,
                 learningRateHistory,
@@ -9394,6 +10658,346 @@
                     });
                     throw error;
                 }
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // Engine 10: batch-size advice, performance benchmark, engine info
+        // ------------------------------------------------------------------
+
+        async deviceBufferLimit() {
+            let maxBind = 128 * 1024 * 1024, source = "WebGPU default limit (128 MiB)";
+            try {
+                if (typeof navigator !== "undefined" && navigator.gpu) {
+                    const a = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
+                    if (a && a.limits) {
+                        maxBind = Math.max(maxBind, Math.min(a.limits.maxStorageBufferBindingSize, a.limits.maxBufferSize, 512 * 1024 * 1024));
+                        source = "this adapter (capped at 512 MiB)";
+                    }
+                }
+            } catch (e) { /* keep the default */ }
+            return {maxBind, source};
+        }
+
+        // Recommends a training batch size for this model, vocabulary and dataset.
+        // Step 1 is arithmetic (memory plan of the device + the real sequence lengths).
+        // With options.measure the candidate sizes are also timed on the real GPU
+        // (weights are never changed: gradients are produced and thrown away) and the
+        // recommendation becomes the smallest size within 5% of the best throughput.
+        async adviseBatchSize(model, vocabulary, dataset, options) {
+            const o = options || {};
+            this.validateSequenceModel(model);
+            const sequences = this.prepareSequenceDataset(dataset, vocabulary, model);
+            const V = model.vocabularySize, H = model.hiddenSize, E = model.embeddingDimensions;
+            const defaults = this.trainingDefaults || {};
+            const budgetMB = Number.isFinite(defaults.gpuMemoryBudgetMB) ? defaults.gpuMemoryBudgetMB : 256;
+            const limit = await this.deviceBufferLimit();
+            const K = MyAIGPUKit.MyAIGPU;
+            const plan = K.planMemory({V, H, E, maxPositions: 4096, maxBind: limit.maxBind,
+                budgetBytes: budgetMB * 1024 * 1024, stagingCopies: defaults.gpuPipeline === false ? 1 : 2});
+            const lengths = sequences.map(s => s.tokens.length - 1);
+            const analytic = K.recommendBatchSize({plan, lengths, datasetSize: sequences.length,
+                maxBatch: 1024, minUpdatesPerEpoch: o.minUpdatesPerEpoch, saturationRows: o.saturationRows});
+            const report = {
+                engineVersion: ENGINE_VERSION,
+                recommended: analytic.recommended,
+                method: "estimate",
+                model: {vocabulary: V, hidden: H, embedding: E},
+                bufferLimitFrom: limit.source, memoryBudgetMB: budgetMB,
+                estimate: analytic,
+                measured: null,
+                note: V < (defaults.gpuMinVocabulary || 1000)
+                    ? "The vocabulary is below gpuMinVocabulary, so training runs on the CPU, where the batch size changes learning behaviour but not speed."
+                    : "Smaller batches take more optimizer steps per epoch; the recommendation is the smallest batch that already keeps the GPU busy."
+            };
+            if (!o.measure) return report;
+
+            let gpu = null;
+            try {
+                const create = this.gpuFactory || (c => MyAIGPUKit.MyAIGPU.create(c));
+                gpu = await create({V, H, maxPositions: 4096, memoryBudgetMB: budgetMB, log: () => {},
+                    pipeline: defaults.gpuPipeline !== false});
+                const flat = this.cloneFlat(this.getFlat(model));
+                await gpu.uploadGruWeights(flat);
+                gpu.uploadOutputWeights(flat.oW, flat.oB);
+                await gpu._ensureBackward();
+                let fast = false;
+                if (defaults.gpuFusedKernels !== false) {
+                    try { await gpu._ensureFast(); fast = true; } catch (e) { fast = false; }
+                }
+                const bptt = 32;
+                const results = [];
+                const candidates = analytic.table.filter(r => r.chunks <= 2).map(r => r.batchSize);
+                for (const B of candidates) {
+                    const times = [];
+                    let tokens = 0;
+                    for (let rep = 0; rep < 4; rep++) {          // rep 0 is the warm-up
+                        const group = [];
+                        for (let k = 0; k < B; k++) group.push(sequences[(rep * B + k) % sequences.length]);
+                        const t0 = now();
+                        await gpu.trainBatchFull(group, {bptt, fast, fused: fast, pipeline: fast, sortByLength: false});
+                        const ms = now() - t0;
+                        gpu.clearAllGradients();
+                        if (rep > 0) { times.push(ms); tokens = group.reduce((a, s) => a + s.targetCount, 0); }
+                    }
+                    times.sort((a, c) => a - c);
+                    const ms = times[Math.floor(times.length / 2)];
+                    results.push({batchSize: B, ms: +ms.toFixed(1), tokensPerSecond: Math.round(tokens / (ms / 1000))});
+                }
+                const best = Math.max(...results.map(r => r.tokensPerSecond));
+                const pick = results.find(r => r.tokensPerSecond >= 0.95 * best) || results[0];
+                report.measured = {fastPathTimed: fast, results, bestTokensPerSecond: best};
+                if (pick) { report.recommended = pick.batchSize; report.method = "measured on this GPU"; }
+            } catch (error) {
+                const info = MyAIGPUKit.classifyGpuError(error);
+                report.measured = {error: info.code + ": " + info.message};
+            } finally {
+                if (gpu) { try { gpu.destroy(); } catch (e) { /* ignore */ } }
+            }
+            return report;
+        }
+
+        // Cheap arithmetic version used when trainingDefaults.autoBatchSize is on.
+        recommendBatchSizeNow(model, sequences, gpu) {
+            const defaults = this.trainingDefaults || {};
+            const plan = MyAIGPUKit.MyAIGPU.planMemory({
+                V: model.vocabularySize, H: model.hiddenSize, E: model.embeddingDimensions,
+                maxPositions: gpu.maxPositions || 4096, maxBind: gpu.maxBind, budgetBytes: gpu.budgetBytes,
+                stagingCopies: gpu.stagingCopies || 1
+            });
+            return MyAIGPUKit.MyAIGPU.recommendBatchSize({plan, lengths: sequences.map(s => s.tokens.length - 1),
+                datasetSize: sequences.length, maxBatch: 1024});
+        }
+
+        // ---------------- performance benchmark ----------------
+
+        _withDefaults(overrides, fn) {
+            const saved = {};
+            const target = this.trainingDefaults;
+            for (const k of Object.keys(overrides)) { saved[k] = target[k]; target[k] = overrides[k]; }
+            const restore = () => { for (const k of Object.keys(saved)) { if (saved[k] === undefined) delete target[k]; else target[k] = saved[k]; } };
+            let result;
+            try { result = fn(); } catch (e) { restore(); throw e; }
+            if (result && typeof result.then === "function") return result.then(v => { restore(); return v; }, e => { restore(); throw e; });
+            restore();
+            return result;
+        }
+
+        buildBenchmarkTask(spec) {
+            let s = 4242 >>> 0;
+            const rnd = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+            const words = [];
+            for (let i = 0; i < spec.vocabulary; i++) words.push("w" + i);
+            const vocabulary = this.createVocabularyFromText("user : gef . " + words.join(" "));
+            const table = this.createEmbeddingTable(vocabulary, spec.embedding, 11);
+            const model = this.initializeSequenceModel(vocabulary, table, spec.hidden, 13);
+            const pick = k => Array.from({length: k}, () => "w" + Math.floor(rnd() * spec.vocabulary)).join(" ");
+            const dataset = [];
+            for (let i = 0; i < spec.examples; i++) {
+                dataset.push({text: "user: " + pick(2 + Math.floor(rnd() * 9)) + ". gef: " + pick(2 + Math.floor(rnd() * 12)) + "."});
+            }
+            return {vocabulary, model, dataset};
+        }
+
+        loadPerformanceHistory() {
+            if (this._perfHistory) return this._perfHistory;
+            let list = [];
+            try {
+                if (typeof localStorage !== "undefined") {
+                    const raw = localStorage.getItem("myai-gef-performance-history");
+                    if (raw) list = JSON.parse(raw);
+                }
+            } catch (e) { list = []; }
+            this._perfHistory = Array.isArray(list) ? list : [];
+            return this._perfHistory;
+        }
+
+        savePerformanceRecord(record) {
+            const list = this.loadPerformanceHistory();
+            list.push(record);
+            while (list.length > 30) list.shift();
+            try { if (typeof localStorage !== "undefined") localStorage.setItem("myai-gef-performance-history", JSON.stringify(list)); }
+            catch (e) { /* storage may be unavailable; the in-memory history still works */ }
+        }
+
+        // Trains the same synthetic task (fixed seeds) with the Engine 9 path and the
+        // current (Engine 10) path, alternating runs so drift hits both equally, and
+        // reports throughput, the speed-up, whether both end at the same loss, the
+        // data-preparation cache effect, and a comparison with earlier results.
+        //   options: examples, epochs, batchSize, vocabulary, repeats, tolerance (% allowed
+        //   slowdown), baseline (JSON text of an earlier report/record, or "" = last
+        //   stored result of the same size)
+        async runPerformanceBenchmark(options) {
+            const o = options || {};
+            const clamp = (v, lo, hi, d) => { v = Math.floor(Number(v)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
+            const spec = {
+                examples: clamp(o.examples, 8, 4000, 64), epochs: clamp(o.epochs, 1, 20, 2),
+                batchSize: clamp(o.batchSize, 2, 1024, 32), vocabulary: clamp(o.vocabulary, 1000, 30000, 1500),
+                hidden: 48, embedding: 24, repeats: clamp(o.repeats, 1, 5, 2)
+            };
+            const tolerance = Number.isFinite(Number(o.tolerance)) && Number(o.tolerance) >= 0 ? Number(o.tolerance) : 10;
+            const task = this.buildBenchmarkTask(spec);
+            const lr = 0.003, bptt = 32;
+
+            const legacy = {gpuFusedKernels: false, gpuPipeline: false, precomputeBatches: false, datasetCache: false,
+                batchLayout: "random", autoBatchSize: false};
+            const current = {batchSize: spec.batchSize};
+            legacy.batchSize = spec.batchSize;
+
+            // data preparation: cold vs cached
+            const prepBench = this._withDefaults({datasetCache: true}, () => {
+                this.clearDatasetCache();
+                const a = now();
+                const seqs = this.prepareSequenceDataset(task.dataset, task.vocabulary, task.model);
+                const cold = now() - a;
+                let warm = Infinity;
+                for (let i = 0; i < 5; i++) {          // best of 5: the first hit still warms up the JIT
+                    const b = now();
+                    this.prepareSequenceDataset(task.dataset, task.vocabulary, task.model);
+                    warm = Math.min(warm, now() - b);
+                }
+                // batch preparation (plan + packed GPU arrays), fresh sequence objects = cold
+                const plan = MyAIGPUKit.MyAIGPU.planMemory({V: spec.vocabulary + 4, H: spec.hidden, E: spec.embedding, stagingCopies: 2});
+                const fresh = seqs.map(s => ({...s}));
+                const pack = list => {
+                    const t = now();
+                    for (let i = 0; i < list.length; i += spec.batchSize) {
+                        const group = list.slice(i, i + spec.batchSize);
+                        const p = MyAIGPUKit.MyAIGPU.planChunksFor(plan, group, {});
+                        for (const c of p.chunks) MyAIGPUKit.packChunk(group, c.order, c.maxT);
+                    }
+                    return now() - t;
+                };
+                const packCold = pack(fresh), packWarm = pack(fresh);
+                return {
+                    datasetPrepareMs: {cold: +cold.toFixed(2), cached: +warm.toFixed(3)},
+                    batchPrepareMs: {firstPass: +packCold.toFixed(2), reusedPass: +packWarm.toFixed(2)}
+                };
+            });
+
+            const runOne = async over => {
+                return this._withDefaults(over, async () => {
+                    if (over.datasetCache === false) this.clearDatasetCache();
+                    const model = JSON.parse(JSON.stringify(task.model));
+                    // Training prints a lot; keep the console readable while benchmarking.
+                    const realLog = console.log;
+                    let res;
+                    try {
+                        console.log = () => {};
+                        res = await this.trainLanguageModel(model, task.vocabulary, task.dataset, spec.epochs, lr, bptt,
+                            {seed: 4242, profile: true, evaluationInterval: spec.epochs});
+                    } finally {
+                        console.log = realLog;
+                    }
+                    const t = res.timings && res.timings.training ? res.timings.training : {};
+                    const compute = Number(t.computeMs) > 0 ? Number(t.computeMs) : Number(t.wallMs);
+                    const perf = res.performance || {};
+                    return {
+                        tokensPerSecond: compute > 0 ? Math.round(res.tokensTrained / (compute / 1000)) : 0,
+                        computeMs: Math.round(compute), wallMs: Math.round(Number(t.wallMs) || 0),
+                        finalLoss: res.finalLoss, gpu: !!res.gpuTraining,
+                        fastPath: perf.gpuFastPath || null, gpuWaitMs: perf.gpuWaitMs || 0
+                    };
+                });
+            };
+
+            const runs = {engine9: [], engine10: []};
+            for (let r = 0; r < spec.repeats; r++) {
+                runs.engine9.push(await runOne(legacy));
+                runs.engine10.push(await runOne(current));
+            }
+            const best = list => list.reduce((a, c) => (c.tokensPerSecond > a.tokensPerSecond ? c : a), list[0]);
+            const b9 = best(runs.engine9), b10 = best(runs.engine10);
+            const lossDiff = Math.abs(b9.finalLoss - b10.finalLoss) / Math.max(Math.abs(b9.finalLoss), 1e-12);
+            const speedup = b9.tokensPerSecond > 0 ? b10.tokensPerSecond / b9.tokensPerSecond : null;
+            const gpuUsed = b10.gpu;
+            const key = (gpuUsed ? "gpu" : "cpu") + "|v" + spec.vocabulary + "|n" + spec.examples + "|e" + spec.epochs + "|b" + spec.batchSize;
+
+            const record = {
+                engine: ENGINE_VERSION, when: new Date().toISOString(), key,
+                tokensPerSecond: b10.tokensPerSecond, engine9PathTokensPerSecond: b9.tokensPerSecond
+            };
+
+            // earlier results to compare with
+            let baseline = null, baselineFrom = null;
+            if (typeof o.baseline === "string" && o.baseline.trim()) {
+                let parsed;
+                try { parsed = JSON.parse(o.baseline); } catch (e) { throw new Error("The baseline is not valid JSON: " + e.message); }
+                const list = Array.isArray(parsed) ? parsed : [parsed.record || parsed];
+                baseline = list.filter(r => r && r.key === key && Number(r.tokensPerSecond) > 0).pop() || null;
+                baselineFrom = baseline ? "the baseline you supplied (engine " + baseline.engine + ")" : null;
+                if (!baseline) baselineFrom = "no entry of the supplied baseline matches this benchmark size (" + key + ")";
+            } else {
+                baseline = this.loadPerformanceHistory().filter(r => r.key === key).pop() || null;
+                baselineFrom = baseline ? "the last stored run of this size (engine " + baseline.engine + ", " + baseline.when + ")"
+                    : "no earlier run of this size is stored yet";
+            }
+            const checks = [];
+            if (speedup !== null) {
+                checks.push({check: "Engine 10 path vs Engine 9 path", ok: speedup >= 1 - tolerance / 100,
+                    detail: "x" + speedup.toFixed(2) + " (" + b10.tokensPerSecond + " vs " + b9.tokensPerSecond + " tokens/s)"});
+            }
+            checks.push({check: "both paths reach the same loss", ok: lossDiff <= 2e-3,
+                detail: "relative difference " + lossDiff.toExponential(1)});
+            if (baseline) {
+                const ratio = b10.tokensPerSecond / baseline.tokensPerSecond;
+                checks.push({check: "throughput vs earlier result", ok: ratio >= 1 - tolerance / 100,
+                    detail: "x" + ratio.toFixed(2) + " (" + b10.tokensPerSecond + " vs " + baseline.tokensPerSecond + " tokens/s)"});
+            }
+            const status = checks.every(c => c.ok) ? "PASS" : "REGRESSION";
+            this.savePerformanceRecord(record);
+
+            return {
+                status, engineVersion: ENGINE_VERSION, device: gpuUsed ? "GPU (WebGPU)" : "CPU",
+                benchmark: {...spec, repeats: spec.repeats, allowedSlowdownPercent: tolerance},
+                speedupVsEngine9Path: speedup === null ? null : +speedup.toFixed(3),
+                engine9Path: {bestTokensPerSecond: b9.tokensPerSecond, runs: runs.engine9},
+                engine10Path: {bestTokensPerSecond: b10.tokensPerSecond, runs: runs.engine10},
+                preparation: prepBench,
+                checks, comparedWith: baselineFrom,
+                record,
+                note: "Copy the 'record' value into the baseline field of a later run (or of another engine version) to compare them."
+            };
+        }
+
+        // ---------------- blocks ----------------
+
+        gpuBatchAdvice(args) {
+            return this.reportAsync(async () => this.adviseBatchSize(
+                this.parseJSON(args.MODEL, "Sequence model"),
+                this.parseJSON(args.VOCAB, "Vocabulary"),
+                this.parseJSON(args.DATASET, "Training dataset"),
+                {measure: Number(args.MEASURE) === 1}
+            ));
+        }
+
+        performanceBenchmark(args) {
+            return this.reportAsync(async () => this.runPerformanceBenchmark({
+                examples: args.EXAMPLES, epochs: args.EPOCHS, batchSize: args.BATCH, vocabulary: args.VOCABSIZE,
+                baseline: String(args.BASELINE || ""), tolerance: args.TOLERANCE
+            }));
+        }
+
+        clearEngineCaches() {
+            this.clearDatasetCache();
+            this._parseCache.clear();
+            console.log("Engine caches cleared (prepared datasets and parsed JSON).");
+        }
+
+        enginePerformanceInfo() {
+            return this.report(() => {
+                const d = this.trainingDefaults || {};
+                return {
+                    engineVersion: ENGINE_VERSION,
+                    settings: {
+                        gpuFusedKernels: d.gpuFusedKernels !== false, gpuPipeline: d.gpuPipeline !== false,
+                        precomputeBatches: d.precomputeBatches !== false, datasetCache: d.datasetCache !== false,
+                        batchLayout: d.batchLayout || "random", autoBatchSize: d.autoBatchSize === true
+                    },
+                    datasetCache: {...this._datasetCacheStats},
+                    lastDatasetPreparation: this._lastDatasetPrep || null,
+                    storedBenchmarkRuns: this.loadPerformanceHistory().length
+                };
             });
         }
     }
