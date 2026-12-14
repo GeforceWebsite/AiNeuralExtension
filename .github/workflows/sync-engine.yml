@@ -1,5 +1,4 @@
-
-name: Sync Latest Engine.js
+name: Sync Latest Engine.js to MyAI.js
 
 on:
   release:
@@ -10,121 +9,94 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-engine-to-myai
+  cancel-in-progress: false
+
 jobs:
-  update-engine:
-    name: Download and Upload Engine.js
-
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.event.release.tag_name, 'Engine')
-
+  update-myai:
+    name: Copy latest Engine.js to MyAI.js
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'Engine') }}
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Check out main
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
 
-      - name: Find latest Engine release
+      - name: Find the latest published Engine release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Finding latest Engine release..."
+          releases_json="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
 
-          RELEASES=$(gh release list \
-            --limit 1000 \
-            --json tagName,publishedAt,isDraft,isPrerelease)
-
-          LATEST_TAG=$(echo "$RELEASES" | jq -r '
-            [
-              .[]
-              | select(.tagName | startswith("Engine"))
-              | select(.isDraft == false)
-              | select(.isPrerelease == false)
-            ]
-            | sort_by(.publishedAt)
+          latest_tag="$(jq -r '
+            add
+            | map(select(
+                .draft == false
+                and .prerelease == false
+                and .published_at != null
+                and (.tag_name | startswith("Engine"))
+              ))
+            | sort_by(.published_at)
             | last
-            | .tagName // empty
-          ')
+            | .tag_name // empty
+          ' <<< "$releases_json")"
 
-          if [ -z "$LATEST_TAG" ]; then
-            echo "::error::No published Engine releases found."
+          if [ -z "$latest_tag" ]; then
+            echo "::error::No published, non-prerelease release with an Engine-prefixed tag was found."
             exit 1
           fi
 
-          echo "Found release: $LATEST_TAG"
+          echo "Selected latest Engine release: $latest_tag"
+          echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
 
-          echo "LATEST_TAG=$LATEST_TAG" >> "$GITHUB_ENV"
-
-      - name: Download Engine.js
+      - name: Download Engine.js from the selected release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/engine"
+          mkdir -p "$RUNNER_TEMP/engine-release"
 
-          echo "Downloading Engine.js from $LATEST_TAG..."
-
-          gh release download "$LATEST_TAG" \
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             --pattern "Engine.js" \
-            --dir "$RUNNER_TEMP/engine"
+            --dir "$RUNNER_TEMP/engine-release"
 
-          if [ ! -s "$RUNNER_TEMP/engine/Engine.js" ]; then
-            echo "::error::Engine.js was not found in release assets."
+          if [ ! -s "$RUNNER_TEMP/engine-release/Engine.js" ]; then
+            echo "::error::The selected release does not contain a non-empty Engine.js asset."
             exit 1
           fi
 
-          echo "Download successful."
-          ls -lh "$RUNNER_TEMP/engine/Engine.js"
+          ls -lh "$RUNNER_TEMP/engine-release/Engine.js"
 
-      - name: Checkout or create Engine branch
+      - name: Replace MyAI.js on main
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if git ls-remote --exit-code --heads origin refs/heads/Engine >/dev/null 2>&1; then
-            echo "Engine branch exists."
-            git fetch origin Engine
-            git checkout -B Engine origin/Engine
-          else
-            echo "Creating Engine branch."
-            git checkout -b Engine
-          fi
-
-      - name: Copy Engine.js into branch
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cp "$RUNNER_TEMP/engine/Engine.js" ./Engine.js
-
-          echo "File copied:"
-          ls -lh Engine.js
-
-      - name: Commit and push
-        shell: bash
-        run: |
-          set -euo pipefail
+          cp "$RUNNER_TEMP/engine-release/Engine.js" ./MyAI.js
 
           git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add Engine.js
+          git add -- MyAI.js
 
           if git diff --cached --quiet; then
-            echo "Engine.js is already up to date."
-          else
-            git commit -m "Update Engine.js from $LATEST_TAG"
+            echo "MyAI.js already matches $RELEASE_TAG. No commit is needed."
+            exit 0
           fi
 
-          git push origin HEAD:refs/heads/Engine
-
-          echo "Successfully updated Engine branch!"
+          git commit -m "Update MyAI.js from $RELEASE_TAG"
+          git push origin HEAD:main
