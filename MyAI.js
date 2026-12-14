@@ -6357,7 +6357,14 @@
                 const dims = ctx.gpu.runForward(probe);
                 const cache = await ctx.gpu.readCache(dims);
                 const H = f.H;
-                let ok = true, worst = 0;
+                // WebGPU uses Float32 while the CPU reference uses Float64.
+                // A 0.002 normalized tolerance is also used by the independent
+                // GPU backward-gradient check below. Keep the backward check as
+                // a separate gate: passing forward alone never enables fused training.
+                const forwardTolerance = 2e-3;
+                const planeNames = ["Hs", "Z", "R", "N", "RH"];
+                const planeWorst = new Float64Array(planeNames.length);
+                let ok = true, worst = 0, worstPlane = "none";
 
                 for (let b = 0; b < probe.length; b++) {
                     const T = probe[b].tokens.length - 1;
@@ -6365,16 +6372,35 @@
                     const planes = [ws.Hs, ws.Z, ws.R, ws.N, ws.RH];
                     for (let k = 0; k < 5; k++) {
                         const off = k * dims.S + b * dims.maxT * H;
-                        const c = MyAIGPUKit.compareArrays("forward", cache.subarray(off, off + T * H), planes[k].subarray(0, T * H), 1e-3);
-                        worst = Math.max(worst, c.normalised);
+                        const c = MyAIGPUKit.compareArrays(
+                            "forward " + planeNames[k],
+                            cache.subarray(off, off + T * H),
+                            planes[k].subarray(0, T * H),
+                            forwardTolerance
+                        );
+                        planeWorst[k] = Math.max(planeWorst[k], c.normalised);
+                        if (c.normalised > worst) {
+                            worst = c.normalised;
+                            worstPlane = planeNames[k];
+                        }
                         if (!c.pass) ok = false;
                     }
                 }
 
+                const planeSummary = planeNames.map((name, i) =>
+                    name + "=" + planeWorst[i].toExponential(3)
+                ).join(", ");
+
                 if (!ok) {
-                    console.log("GPU forward self-check FAILED (worst normalised error " + worst +
+                    console.log("GPU forward self-check FAILED (worst normalized error " +
+                        worst.toExponential(6) + " in " + worstPlane +
+                        "; tolerance " + forwardTolerance + "; per-plane: " + planeSummary +
                         "). Using the CPU for the GRU forward pass instead.");
                     ctx.fwdOK = false;
+                } else {
+                    console.log("GPU forward self-check PASSED (worst normalized error " +
+                        worst.toExponential(6) + " in " + worstPlane +
+                        "; tolerance " + forwardTolerance + "; per-plane: " + planeSummary + ").");
                 }
                 return ctx.fwdOK;
             } catch (error) {
