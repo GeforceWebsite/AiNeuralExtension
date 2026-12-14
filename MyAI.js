@@ -2037,7 +2037,7 @@
                 // sequence (the original behaviour). Larger batches share one
                 // Adam update (much less optimizer work) but need a retested
                 // learning rate. Try 4, 8, 16.
-                batchSize: 1,
+                batchSize: 32,
 
                 // Sampled softmax for TRAINING only. 0 = exact softmax over the
                 // whole vocabulary (original). N > 0 = score only the correct
@@ -2065,7 +2065,7 @@
                 //     gradients crosses back). Checked once at start-up against
                 //     the CPU backward pass; falls back automatically.
                 gpuEvaluation: true,
-                gpuTraining: false,
+                gpuTraining: true,
                 gpuForward: true,
                 gpuBackward: true,
                 gpuMinVocabulary: 1000
