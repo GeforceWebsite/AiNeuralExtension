@@ -2033,10 +2033,10 @@
                 minLearningRateFraction: 0.1,
                 keepBestCheckpoint: true,
 
-                // Sequences per optimizer update. 1 = update after every
-                // sequence (the original behaviour). Larger batches share one
-                // Adam update (much less optimizer work) but need a retested
-                // learning rate. This benchmark build tests 64 sequences per update.
+                // Sequences per optimizer update. This default can be changed
+                // at runtime from a TurboWarp script with the
+                // "set training batch size to [SIZE]" block. The current
+                // development default is 64; valid runtime values are 1-1024.
                 batchSize: 64,
 
                 // Sampled softmax for TRAINING only. 0 = exact softmax over the
@@ -2387,6 +2387,19 @@
                             HIDDEN: {type: Scratch.ArgumentType.NUMBER, defaultValue: 48},
                             SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 12345}
                         }
+                    },
+                    {
+                        opcode: "setTrainingBatchSize",
+                        blockType: Scratch.BlockType.COMMAND,
+                        text: "set training batch size to [SIZE]",
+                        arguments: {
+                            SIZE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 64}
+                        }
+                    },
+                    {
+                        opcode: "trainingBatchSize",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "training batch size"
                     },
                     {
                         opcode: "trainSequenceModel",
@@ -7205,6 +7218,7 @@
             console.log("GRU hidden size:", model.hiddenSize);
             console.log("Vocabulary size:", model.vocabularySize);
             console.log("Training examples:", sequences.length);
+            console.log("Runtime training batch size:", batchSize);
             console.log("Tokens per epoch:", totalTrainingTokens, "| planned this session:", totalTrainingTokens * epochs);
             console.log("Initial evaluated loss:", initialLoss);
 
@@ -8496,6 +8510,35 @@
                 Number(args.HIDDEN),
                 Number(args.SEED)
             ));
+        }
+
+        // Runtime training configuration: changing this block updates the
+        // default used by both normal and validation training blocks. It does
+        // not modify model weights or require reloading this extension.
+        setTrainingBatchSize(args) {
+            const requested = Number(args.SIZE);
+            if (!Number.isFinite(requested)) {
+                console.error("GEF: batch size must be a finite number from 1 to 1024.");
+                return;
+            }
+
+            const size = Math.floor(requested);
+            if (size < 1 || size > 1024) {
+                console.error("GEF: batch size must be a whole number from 1 to 1024. Received:", args.SIZE);
+                return;
+            }
+
+            this.trainingDefaults.batchSize = size;
+            console.log("GEF training batch size set to:", size);
+            if (size < 2) {
+                console.warn("GEF: batch size 1 disables GPU training; the CPU training path will be used.");
+            }
+        }
+
+        // Reporter for checking the current runtime batch-size setting.
+        trainingBatchSize() {
+            return this.trainingDefaults && Number.isInteger(this.trainingDefaults.batchSize)
+                ? this.trainingDefaults.batchSize : 64;
         }
 
         // Same as trainSequenceModel, plus a fixed validation set measured
