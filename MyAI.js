@@ -1,6 +1,12 @@
 (function (Scratch) {
     "use strict";
 
+    // GEF ENGINE 10.2: validation-driven early stopping. With a validation
+    // set, full-precision validation loss is checked every epoch by default.
+    // Training uses a minimum-improvement threshold, a patience window and a
+    // minimum epoch count, then restores the best weights AND Adam state.
+    // No validation set means early stopping is safely inactive.
+    //
     // GEF ENGINE 10.1: padding-aware chunking. A batch is split into
     // length-sorted sub-batches chosen to minimise padded rows plus a per-chunk
     // overhead (an exact optimum, no change to the summed gradients). An online
@@ -94,7 +100,7 @@
         ? () => performance.now()
         : () => Date.now();
 
-    const ENGINE_VERSION = 10;
+    const ENGINE_VERSION = 10.2;
 
     // SIMD output-layer kernels (scores4, grad4), compiled from WAT.
     const WASM_KERNELS_BASE64 = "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";
@@ -3233,6 +3239,15 @@
                 lrSchedule: "cosine",
                 warmupFraction: 0.05,
                 minLearningRateFraction: 0.1,
+
+                // Validation-driven early stopping. These defaults apply to
+                // validated training; without a validation set, training runs
+                // for the requested epoch count because there is no safe signal
+                // for deciding when generalization has stopped improving.
+                earlyStopping: true,
+                earlyStoppingPatience: 5,
+                earlyStoppingMinDelta: 0.001,
+                earlyStoppingMinEpochs: 10,
                 keepBestCheckpoint: true,
 
                 // Sequences per optimizer update. This default can be changed
@@ -3635,6 +3650,17 @@
                         opcode: "trainingBatchSize",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "training batch size"
+                    },
+                    {
+                        opcode: "setEarlyStopping",
+                        blockType: Scratch.BlockType.COMMAND,
+                        text: "set early stopping [ENABLED] patience [PATIENCE] min improvement [DELTA] minimum epochs [MINEPOCHS]",
+                        arguments: {
+                            ENABLED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            PATIENCE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 5},
+                            DELTA: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.001},
+                            MINEPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 10}
+                        }
                     },
                     {
                         opcode: "trainSequenceModel",
@@ -8799,7 +8825,31 @@
                 ? pick("lrSchedule", "constant") : "constant";
             const warmupFraction = Math.min(0.5, Math.max(0, Number(pick("warmupFraction", 0)) || 0));
             const minFraction = Math.min(1, Math.max(0, Number(pick("minLearningRateFraction", 0.1))));
-            const keepBestCheckpoint = !!pick("keepBestCheckpoint", false);
+
+            // Early stopping watches validation loss only. It never uses training
+            // loss as a substitute, because training loss can keep falling while
+            // generalization gets worse.
+            const earlyStoppingEnabled = pick("earlyStopping", true) !== false;
+            const patienceRaw = Number(pick("earlyStoppingPatience", 5));
+            const earlyStoppingPatience = Number.isFinite(patienceRaw)
+                ? Math.max(1, Math.min(1000, Math.floor(patienceRaw))) : 5;
+            const minDeltaRaw = Number(pick("earlyStoppingMinDelta", 0.001));
+            const earlyStoppingMinDelta = Number.isFinite(minDeltaRaw) && minDeltaRaw >= 0
+                ? minDeltaRaw : 0.001;
+            const minEpochsRaw = Number(pick("earlyStoppingMinEpochs", 10));
+            const earlyStoppingMinEpochs = Number.isFinite(minEpochsRaw)
+                ? Math.max(1, Math.min(10000, Math.floor(minEpochsRaw))) : 10;
+            const earlyStoppingActive = earlyStoppingEnabled && !!validationSequences;
+            const requestedKeepBestCheckpoint = !!pick("keepBestCheckpoint", true);
+            // Early stopping is only useful if the best model can be restored.
+            const keepBestCheckpoint = earlyStoppingActive || requestedKeepBestCheckpoint;
+
+            if (earlyStoppingEnabled && !validationSequences) {
+                console.warn("GEF early stopping is enabled but inactive: no validation dataset was supplied. Use the validated training block to enable it.");
+            }
+            if (earlyStoppingActive && !requestedKeepBestCheckpoint) {
+                console.warn("GEF: best-checkpoint restoration is required by early stopping, so keepBestCheckpoint has been enabled for this run.");
+            }
 
             // Mini-batch size and optional sampled softmax (see trainingDefaults).
             let batchSize = Math.max(1, Math.floor(Number(pick("batchSize", 1)) || 1));
@@ -8962,9 +9012,13 @@
             // Full-dataset evaluation is expensive with a large vocabulary.
             // Measure it every ten epochs, plus the final epoch.
             const evaluationInterval = (Number.isInteger(opts.evaluationInterval) && opts.evaluationInterval > 0)
-                ? opts.evaluationInterval : 10;
+                ? opts.evaluationInterval : (earlyStoppingActive ? 1 : 10);
             const metricsHistory = [];
             let bestValidationLoss = Infinity, bestValidationEpoch = null;
+            let earlyStoppingReferenceLoss = Infinity;
+            let staleValidationChecks = 0;
+            let stoppedEarly = false, stopReason = null;
+            let epochsCompleted = 0;
             const shuffleRandom = (Number.isFinite(opts.seed) && opts.seed > 0)
                 ? this.seededRandom(opts.seed) : undefined;
             const measureAll = async () => ({
@@ -8982,6 +9036,17 @@
                 const first = await measureAll();
                 metricsHistory.push({epoch: 0, updateLoss: null, ...first});
                 initialLoss = first.train.loss;
+
+                // Treat the untrained model as epoch 0. This prevents early
+                // stopping from returning a model worse than the starting point.
+                if (earlyStoppingActive) {
+                    bestValidationLoss = first.validation.loss;
+                    bestValidationEpoch = 0;
+                    bestTrainLoss = first.train.loss;
+                    earlyStoppingReferenceLoss = first.validation.loss;
+                    if (keepBestCheckpoint) bestSnapshot = this.snapshotTraining(flat, state);
+                }
+
                 phaseEnd(timings.initialEvaluation, initialMeasure);
             }
 
@@ -8993,6 +9058,12 @@
             console.log("Runtime training batch size:", batchSize);
             console.log("Tokens per epoch:", totalTrainingTokens, "| planned this session:", totalTrainingTokens * epochs);
             console.log("Initial evaluated loss:", initialLoss);
+            console.log("Early stopping:", earlyStoppingActive
+                ? "ON | patience " + earlyStoppingPatience +
+                    " validation checks | min improvement " + earlyStoppingMinDelta +
+                    " | minimum epochs " + earlyStoppingMinEpochs +
+                    " | evaluation every " + evaluationInterval + " epoch(s)"
+                : (earlyStoppingEnabled ? "enabled but inactive (validation set required)" : "OFF"));
 
             const logInterval = Math.max(1, Math.floor(epochs / 20));
             const discordSessionId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
@@ -9006,6 +9077,7 @@
             const PREP_CACHE_BYTES = 96 * 1024 * 1024;
 
             for (let epoch = 0; epoch < epochs; epoch++) {
+                epochsCompleted = epoch + 1;
                 let updateLoss = 0;
                 const tokensAtEpochStart = tokensTrained;
                 const trainMark = phaseStart();
@@ -9127,11 +9199,23 @@
                             bestValidationEpoch = epoch + 1;
 
                             // Remember these weights unless this is the last
-                            // epoch (then the current weights already are them).
+                            // requested epoch (then the current weights already
+                            // are them). The optimizer moments are saved too.
                             if (keepBestCheckpoint) {
                                 if (gpuTrain && epoch !== epochs - 1) await this.syncGpuToCpu(flat, state, gpuCtx);
                                 bestSnapshot = epoch === epochs - 1 ? null : this.snapshotTraining(flat, state);
                                 bestTrainLoss = metrics.train.loss;
+                            }
+                        }
+
+                        if (earlyStoppingActive) {
+                            // Patience resets only after a meaningful improvement
+                            // from the last significant validation-loss milestone.
+                            if (metrics.validation.loss < earlyStoppingReferenceLoss - earlyStoppingMinDelta) {
+                                earlyStoppingReferenceLoss = metrics.validation.loss;
+                                staleValidationChecks = 0;
+                            } else {
+                                staleValidationChecks++;
                             }
                         }
                     }
@@ -9182,6 +9266,19 @@
                         "| tokens trained:", tokensTrained
                     );
                 }
+
+                if (earlyStoppingActive && shouldEvaluate &&
+                    epoch + 1 >= earlyStoppingMinEpochs &&
+                    staleValidationChecks >= earlyStoppingPatience &&
+                    epoch + 1 < epochs) {
+                    stoppedEarly = true;
+                    stopReason = "Validation loss did not improve by at least " +
+                        earlyStoppingMinDelta + " for " + earlyStoppingPatience +
+                        " consecutive validation checks.";
+                    console.log("GEF early stopping triggered at epoch " + (epoch + 1) +
+                        ": " + stopReason);
+                    break;
+                }
             }
 
             // If an earlier epoch validated better than the last one, return
@@ -9222,7 +9319,9 @@
                     "(validation loss", bestValidationLoss + "), not the last epoch.");
             }
             console.log("Initial evaluated loss:", initialLoss);
+            console.log("Epochs completed:", epochsCompleted, "/", epochs);
             console.log("Tokens trained:", tokensTrained);
+            if (stoppedEarly) console.log("Training stopped early:", stopReason);
             console.log("Final evaluated loss:", finalLoss);
             console.log("Loss change:", finalLoss - initialLoss);
 
@@ -9272,9 +9371,10 @@
                 trainedModel,
                 modelName: trainedModel.identity.name,
                 epochs,
+                epochsCompleted,
                 learningRate,
                 bpttLength,
-                examplesTrained: sequences.length * epochs,
+                examplesTrained: sequences.length * epochsCompleted,
                 tokensTrained,
                 optimizer,
                 resumedAdam,
@@ -9283,6 +9383,17 @@
                 metricsHistory,
                 bestValidationLoss: validationSequences ? bestValidationLoss : null,
                 bestValidationEpoch,
+                earlyStopping: {
+                    enabled: earlyStoppingEnabled,
+                    active: earlyStoppingActive,
+                    patience: earlyStoppingPatience,
+                    minDelta: earlyStoppingMinDelta,
+                    minEpochs: earlyStoppingMinEpochs,
+                    staleValidationChecks,
+                    stopped: stoppedEarly,
+                    stopReason,
+                    evaluationInterval
+                },
                 adamStep: state.adam ? state.adam.step : 0,
                 kernel: wasmActive ? "wasm-simd" : "javascript",
                 batchSize,
@@ -9325,7 +9436,7 @@
                 warmupSteps,
                 learningRateHistory,
                 restoredBestCheckpoint: restoredBest,
-                returnedEpoch: restoredBest ? bestValidationEpoch : epochs,
+                returnedEpoch: restoredBest ? bestValidationEpoch : epochsCompleted,
                 lastEpochLoss,
                 initialLoss,
                 finalLoss,
@@ -10371,6 +10482,44 @@
             if (size < 2) {
                 console.warn("GEF: batch size 1 disables GPU training; the CPU training path will be used.");
             }
+        }
+
+        // Updates validation-driven early-stopping settings at runtime.
+        // ENABLED is 1 (on) or 0 (off); the remaining values are validated.
+        setEarlyStopping(args) {
+            const enabled = Number(args.ENABLED);
+            const patience = Number(args.PATIENCE);
+            const minDelta = Number(args.DELTA);
+            const minEpochs = Number(args.MINEPOCHS);
+
+            if (enabled !== 0 && enabled !== 1) {
+                console.error("GEF: early stopping must be 1 (on) or 0 (off).");
+                return;
+            }
+            if (!Number.isInteger(patience) || patience < 1 || patience > 1000) {
+                console.error("GEF: early-stopping patience must be a whole number from 1 to 1000.");
+                return;
+            }
+            if (!Number.isFinite(minDelta) || minDelta < 0) {
+                console.error("GEF: minimum validation improvement must be a finite number greater than or equal to 0.");
+                return;
+            }
+            if (!Number.isInteger(minEpochs) || minEpochs < 1 || minEpochs > 10000) {
+                console.error("GEF: minimum epochs must be a whole number from 1 to 10000.");
+                return;
+            }
+
+            this.trainingDefaults.earlyStopping = enabled === 1;
+            this.trainingDefaults.earlyStoppingPatience = patience;
+            this.trainingDefaults.earlyStoppingMinDelta = minDelta;
+            this.trainingDefaults.earlyStoppingMinEpochs = minEpochs;
+
+            console.log("GEF early-stopping settings:", {
+                enabled: this.trainingDefaults.earlyStopping,
+                patience,
+                minDelta,
+                minEpochs
+            });
         }
 
         // Reporter for checking the current runtime batch-size setting.
