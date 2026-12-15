@@ -1,6 +1,24 @@
 (function (Scratch) {
     "use strict";
 
+    // GEF ENGINE 11 (first feature): generation quality evaluation. A fixed,
+    // reproducible test suite is sent through the real generateLanguageResponse()
+    // and every result is recorded in a JSON report: prompt, token IDs,
+    // first-token top-5, generated IDs and text, EOS/stop reason, repetition
+    // and other surface checks, a per-step trace of the model's own next-token
+    // distribution, and (when a reference answer exists) teacher-forced loss
+    // next to the free-running result. Two or more reports can be compared to
+    // see whether a new checkpoint really generates better or worse.
+    // The GRU architecture, training, optimizer, tokenizer, vocabulary IDs and
+    // generation algorithm are untouched: this feature only reads the model.
+    // (ENGINE_VERSION below still labels training-performance reports.)
+    //
+    // GEF ENGINE 10.2: validation-driven early stopping. With a validation
+    // set, full-precision validation loss is checked every epoch by default.
+    // Training uses a minimum-improvement threshold, a patience window and a
+    // minimum epoch count, then restores the best weights AND Adam state.
+    // No validation set means early stopping is safely inactive.
+    //
     // GEF ENGINE 10.1: padding-aware chunking. A batch is split into
     // length-sorted sub-batches chosen to minimise padded rows plus a per-chunk
     // overhead (an exact optimum, no change to the summed gradients). An online
@@ -94,7 +112,9 @@
         ? () => performance.now()
         : () => Date.now();
 
-    const ENGINE_VERSION = 10;
+    const ENGINE_VERSION = 10.2;
+    // Version of the generation evaluation reports (see ENGINE 11 above).
+    const GENERATION_EVAL_VERSION = "11.0";
 
     // SIMD output-layer kernels (scores4, grad4), compiled from WAT.
     const WASM_KERNELS_BASE64 = "AGFzbQEAAAABGwJgBn9/f39/fwBgDn9/f39/f39/f39/f39/AAIPAQNlbnYGbWVtb3J5AgABAwMCAAEHEwIHc2NvcmVzNAAABWdyYWQ0AAEKjxACqAQCCH8IeyAFQQN0IQsgBEEDdCEMAkADQCAGQQFqIARPDQEgACAGIAtsaiEHIAcgC2ohCCABIAZBA3RqKwMA/RQhDiAOIQ8gASAGQQN0aisDCP0UIRAgECERIAIhCSACIAVBBXRqIQoCQANAIAkgCk8NASAJ/QADACESIAn9AAMQIRMgB/0KAwAhFCAI/QoDACEVIA4gFCAS/fIB/fABIQ4gDyAUIBP98gH98AEhDyAQIBUgEv3yAf3wASEQIBEgFSAT/fIB/fABIREgCUEgaiEJIAdBCGohByAIQQhqIQgMAAsLIAMgBkEDdGohDSANIA79IQA5AwAgDSAQ/SEAOQMIIA0gDGohDSANIA79IQE5AwAgDSAQ/SEBOQMIIA0gDGohDSANIA/9IQA5AwAgDSAR/SEAOQMIIA0gDGohDSANIA/9IQE5AwAgDSAR/SEBOQMIIAZBAmohBgwACwsgBiAESQRAIAAgBiALbGohByABIAZBA3RqKwMA/RQhDiAOIQ8gAiEJIAIgBUEFdGohCgJAA0AgCSAKTw0BIAn9AAMAIRIgCf0AAxAhEyAH/QoDACEUIA4gFCAS/fIB/fABIQ4gDyAUIBP98gH98AEhDyAJQSBqIQkgB0EIaiEHDAALCyADIAZBA3RqIQ0gDSAO/SEAOQMAIA0gDGohDSANIA79IQE5AwAgDSAMaiENIA0gD/0hADkDACANIAxqIQ0gDSAP/SEBOQMACwviCwMLfw58DnsgDUEDdCEVIAxBA3QhFiANQX5xQQN0IRRBACEYAkADQCAOQQFqIAxPDQEgCyAOQQN0aiEXIBcrAwAhGSAXKwMIIR0gFyAWaiEXIBcrAwAhGiAXKwMIIR4gFyAWaiEXIBcrAwAhGyAXKwMIIR8gFyAWaiEXIBcrAwAhHCAXKwMIISAgAiAOQQN0aiEXIBcgFysDACAZoCAaoCAboCAcoDkDACAXIBcrAwggHaAgHqAgH6AgIKA5AwggGf0UIScgHf0UISsgGv0UISggHv0UISwgG/0UISkgH/0UIS0gHP0UISogIP0UIS4gACAOIBVsaiEPIA8gFWohECABIA4gFWxqIREgESAVaiESQQAhEwJAA0AgEyAUTw0BIAMgE2r9AAMAIS8gBCATav0AAwAhMCAFIBNq/QADACExIAYgE2r9AAMAITIgDyATav0AAwAhMyAQIBNq/QADACE0IBEgE2ohFyAXIBf9AAMAICcgL/3yASAoIDD98gH98AEgKSAx/fIB/fABICogMv3yAf3wAf3wAf0LAwAgEiATaiEXIBcgF/0AAwAgKyAv/fIBICwgMP3yAf3wASAtIDH98gH98AEgLiAy/fIB/fAB/fAB/QsDACAHIBNqIRcgFyAX/QADACAzICf98gEgNCAr/fIB/fAB/fAB/QsDACAIIBNqIRcgFyAX/QADACAzICj98gEgNCAs/fIB/fAB/fAB/QsDACAJIBNqIRcgFyAX/QADACAzICn98gEgNCAt/fIB/fAB/fAB/QsDACAKIBNqIRcgFyAX/QADACAzICr98gEgNCAu/fIB/fAB/fAB/QsDACATQRBqIRMMAAsLIBQgFUkEQCADIBRqKwMAISEgBCAUaisDACEiIAUgFGorAwAhIyAGIBRqKwMAISQgDyAUaisDACElIBAgFGorAwAhJiARIBRqIRcgFyAXKwMAIBkgIaIgGiAioqAgGyAjoqAgHCAkoqCgOQMAIBIgFGohFyAXIBcrAwAgHSAhoiAeICKioCAfICOioCAgICSioKA5AwAgByAUaiEXIBcgFysDACAlIBmiICYgHaKgoDkDACAIIBRqIRcgFyAXKwMAICUgGqIgJiAeoqCgOQMAIAkgFGohFyAXIBcrAwAgJSAboiAmIB+ioKA5AwAgCiAUaiEXIBcgFysDACAlIByiICYgIKKgoDkDAAsgDkECaiEODAALCyAOIAxJBEAgCyAOQQN0aiEXIBcrAwAhGSAXIBZqIRcgFysDACEaIBcgFmohFyAXKwMAIRsgFyAWaiEXIBcrAwAhHCACIA5BA3RqIRcgFyAXKwMAIBmgIBqgIBugIBygOQMAIBn9FCEnIBr9FCEoIBv9FCEpIBz9FCEqIAAgDiAVbGohDyABIA4gFWxqIRFBACETAkADQCATIBRPDQEgAyATav0AAwAhLyAEIBNq/QADACEwIAUgE2r9AAMAITEgBiATav0AAwAhMiAPIBNq/QADACEzIBEgE2ohFyAXIBf9AAMAICcgL/3yASAoIDD98gH98AEgKSAx/fIB/fABICogMv3yAf3wAf3wAf0LAwAgByATaiEXIBcgF/0AAwAgMyAn/fIB/fAB/QsDACAIIBNqIRcgFyAX/QADACAzICj98gH98AH9CwMAIAkgE2ohFyAXIBf9AAMAIDMgKf3yAf3wAf0LAwAgCiATaiEXIBcgF/0AAwAgMyAq/fIB/fAB/QsDACATQRBqIRMMAAsLIBQgFUkEQCADIBRqKwMAISEgBCAUaisDACEiIAUgFGorAwAhIyAGIBRqKwMAISQgDyAUaisDACElIBEgFGohFyAXIBcrAwAgGSAhoiAaICKioCAbICOioCAcICSioKA5AwAgByAUaiEXIBcgFysDACAlIBmioDkDACAIIBRqIRcgFyAXKwMAICUgGqKgOQMAIAkgFGohFyAXIBcrAwAgJSAboqA5AwAgCiAUaiEXIBcgFysDACAlIByioDkDAAsLCw==";
@@ -3233,6 +3253,15 @@
                 lrSchedule: "cosine",
                 warmupFraction: 0.05,
                 minLearningRateFraction: 0.1,
+
+                // Validation-driven early stopping. These defaults apply to
+                // validated training; without a validation set, training runs
+                // for the requested epoch count because there is no safe signal
+                // for deciding when generalization has stopped improving.
+                earlyStopping: true,
+                earlyStoppingPatience: 5,
+                earlyStoppingMinDelta: 0.001,
+                earlyStoppingMinEpochs: 10,
                 keepBestCheckpoint: true,
 
                 // Sequences per optimizer update. This default can be changed
@@ -3637,6 +3666,17 @@
                         text: "training batch size"
                     },
                     {
+                        opcode: "setEarlyStopping",
+                        blockType: Scratch.BlockType.COMMAND,
+                        text: "set early stopping [ENABLED] patience [PATIENCE] min improvement [DELTA] minimum epochs [MINEPOCHS]",
+                        arguments: {
+                            ENABLED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            PATIENCE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 5},
+                            DELTA: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0.001},
+                            MINEPOCHS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 10}
+                        }
+                    },
+                    {
                         opcode: "trainSequenceModel",
                         blockType: Scratch.BlockType.REPORTER,
                         text: "train sequence model [MODEL] vocabulary [VOCAB] dataset [DATASET] epochs [EPOCHS] learning rate [RATE] BPTT length [WINDOW]",
@@ -3799,6 +3839,78 @@
                             VOCAB: {type: Scratch.ArgumentType.STRING, defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'},
                             TRAIN: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"hello gef"}]'},
                             VALIDATION: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"text":"my name is gef"}]'}
+                        }
+                    },
+
+                    // Engine 11: generation quality evaluation (read-only).
+                    {
+                        blockType: Scratch.BlockType.LABEL,
+                        text: "Generation quality evaluation (Engine 11)"
+                    },
+                    {
+                        opcode: "generationDefaultSuiteBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "default generation test suite"
+                    },
+                    {
+                        opcode: "generationSuiteFromDatasetBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "generation test suite from dataset [DATASET] count [COUNT] seed [SEED] category [CATEGORY] assistant name [SPEAKER]",
+                        arguments: {
+                            DATASET: {type: Scratch.ArgumentType.STRING, defaultValue: '[{"prompt":"hello","response":"hi there"}]'},
+                            COUNT: {type: Scratch.ArgumentType.NUMBER, defaultValue: 20},
+                            SEED: {type: Scratch.ArgumentType.NUMBER, defaultValue: 1},
+                            CATEGORY: {type: Scratch.ArgumentType.STRING, defaultValue: "validation"},
+                            SPEAKER: {type: Scratch.ArgumentType.STRING, defaultValue: "gef"}
+                        }
+                    },
+                    {
+                        opcode: "runGenerationTestsBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "run generation tests: model [MODEL] vocabulary [VOCAB] suite [SUITE] settings [SETTINGS] label [LABEL]",
+                        arguments: {
+                            MODEL: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            VOCAB: {
+                                type: Scratch.ArgumentType.STRING,
+                                defaultValue: '{"tokens":["<PAD>","<UNK>","<BOS>","<EOS>"]}'
+                            },
+                            SUITE: {type: Scratch.ArgumentType.STRING, defaultValue: "default"},
+                            SETTINGS: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            LABEL: {type: Scratch.ArgumentType.STRING, defaultValue: "checkpoint 1"}
+                        }
+                    },
+                    {
+                        opcode: "compareGenerationPairBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "compare generation reports: baseline [BASELINE] candidate [CANDIDATE]",
+                        arguments: {
+                            BASELINE: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"},
+                            CANDIDATE: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
+                        }
+                    },
+                    {
+                        opcode: "compareGenerationListBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "compare generation report list [REPORTS] (first is the baseline)",
+                        arguments: {
+                            REPORTS: {type: Scratch.ArgumentType.STRING, defaultValue: "[]"}
+                        }
+                    },
+                    {
+                        opcode: "generationReportSummaryBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "generation report summary [REPORT]",
+                        arguments: {
+                            REPORT: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
+                        }
+                    },
+                    {
+                        opcode: "generationReportResultBlock",
+                        blockType: Scratch.BlockType.REPORTER,
+                        text: "generation report result for prompt id [ID] from [REPORT]",
+                        arguments: {
+                            ID: {type: Scratch.ArgumentType.STRING, defaultValue: "definitions-01"},
+                            REPORT: {type: Scratch.ArgumentType.STRING, defaultValue: "{}"}
                         }
                     },
 
@@ -8799,7 +8911,31 @@
                 ? pick("lrSchedule", "constant") : "constant";
             const warmupFraction = Math.min(0.5, Math.max(0, Number(pick("warmupFraction", 0)) || 0));
             const minFraction = Math.min(1, Math.max(0, Number(pick("minLearningRateFraction", 0.1))));
-            const keepBestCheckpoint = !!pick("keepBestCheckpoint", false);
+
+            // Early stopping watches validation loss only. It never uses training
+            // loss as a substitute, because training loss can keep falling while
+            // generalization gets worse.
+            const earlyStoppingEnabled = pick("earlyStopping", true) !== false;
+            const patienceRaw = Number(pick("earlyStoppingPatience", 5));
+            const earlyStoppingPatience = Number.isFinite(patienceRaw)
+                ? Math.max(1, Math.min(1000, Math.floor(patienceRaw))) : 5;
+            const minDeltaRaw = Number(pick("earlyStoppingMinDelta", 0.001));
+            const earlyStoppingMinDelta = Number.isFinite(minDeltaRaw) && minDeltaRaw >= 0
+                ? minDeltaRaw : 0.001;
+            const minEpochsRaw = Number(pick("earlyStoppingMinEpochs", 10));
+            const earlyStoppingMinEpochs = Number.isFinite(minEpochsRaw)
+                ? Math.max(1, Math.min(10000, Math.floor(minEpochsRaw))) : 10;
+            const earlyStoppingActive = earlyStoppingEnabled && !!validationSequences;
+            const requestedKeepBestCheckpoint = !!pick("keepBestCheckpoint", true);
+            // Early stopping is only useful if the best model can be restored.
+            const keepBestCheckpoint = earlyStoppingActive || requestedKeepBestCheckpoint;
+
+            if (earlyStoppingEnabled && !validationSequences) {
+                console.warn("GEF early stopping is enabled but inactive: no validation dataset was supplied. Use the validated training block to enable it.");
+            }
+            if (earlyStoppingActive && !requestedKeepBestCheckpoint) {
+                console.warn("GEF: best-checkpoint restoration is required by early stopping, so keepBestCheckpoint has been enabled for this run.");
+            }
 
             // Mini-batch size and optional sampled softmax (see trainingDefaults).
             let batchSize = Math.max(1, Math.floor(Number(pick("batchSize", 1)) || 1));
@@ -8962,9 +9098,13 @@
             // Full-dataset evaluation is expensive with a large vocabulary.
             // Measure it every ten epochs, plus the final epoch.
             const evaluationInterval = (Number.isInteger(opts.evaluationInterval) && opts.evaluationInterval > 0)
-                ? opts.evaluationInterval : 10;
+                ? opts.evaluationInterval : (earlyStoppingActive ? 1 : 10);
             const metricsHistory = [];
             let bestValidationLoss = Infinity, bestValidationEpoch = null;
+            let earlyStoppingReferenceLoss = Infinity;
+            let staleValidationChecks = 0;
+            let stoppedEarly = false, stopReason = null;
+            let epochsCompleted = 0;
             const shuffleRandom = (Number.isFinite(opts.seed) && opts.seed > 0)
                 ? this.seededRandom(opts.seed) : undefined;
             const measureAll = async () => ({
@@ -8982,6 +9122,17 @@
                 const first = await measureAll();
                 metricsHistory.push({epoch: 0, updateLoss: null, ...first});
                 initialLoss = first.train.loss;
+
+                // Treat the untrained model as epoch 0. This prevents early
+                // stopping from returning a model worse than the starting point.
+                if (earlyStoppingActive) {
+                    bestValidationLoss = first.validation.loss;
+                    bestValidationEpoch = 0;
+                    bestTrainLoss = first.train.loss;
+                    earlyStoppingReferenceLoss = first.validation.loss;
+                    if (keepBestCheckpoint) bestSnapshot = this.snapshotTraining(flat, state);
+                }
+
                 phaseEnd(timings.initialEvaluation, initialMeasure);
             }
 
@@ -8993,6 +9144,12 @@
             console.log("Runtime training batch size:", batchSize);
             console.log("Tokens per epoch:", totalTrainingTokens, "| planned this session:", totalTrainingTokens * epochs);
             console.log("Initial evaluated loss:", initialLoss);
+            console.log("Early stopping:", earlyStoppingActive
+                ? "ON | patience " + earlyStoppingPatience +
+                    " validation checks | min improvement " + earlyStoppingMinDelta +
+                    " | minimum epochs " + earlyStoppingMinEpochs +
+                    " | evaluation every " + evaluationInterval + " epoch(s)"
+                : (earlyStoppingEnabled ? "enabled but inactive (validation set required)" : "OFF"));
 
             const logInterval = Math.max(1, Math.floor(epochs / 20));
             const discordSessionId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
@@ -9006,6 +9163,7 @@
             const PREP_CACHE_BYTES = 96 * 1024 * 1024;
 
             for (let epoch = 0; epoch < epochs; epoch++) {
+                epochsCompleted = epoch + 1;
                 let updateLoss = 0;
                 const tokensAtEpochStart = tokensTrained;
                 const trainMark = phaseStart();
@@ -9127,11 +9285,25 @@
                             bestValidationEpoch = epoch + 1;
 
                             // Remember these weights unless this is the last
-                            // epoch (then the current weights already are them).
+                            // requested epoch (then the current weights already
+                            // are them). The optimizer moments are saved too.
                             if (keepBestCheckpoint) {
                                 if (gpuTrain && epoch !== epochs - 1) await this.syncGpuToCpu(flat, state, gpuCtx);
                                 bestSnapshot = epoch === epochs - 1 ? null : this.snapshotTraining(flat, state);
                                 bestTrainLoss = metrics.train.loss;
+                            }
+                        }
+
+                        if (earlyStoppingActive) {
+                            // Patience resets only after a meaningful improvement
+                            // from the last significant validation-loss milestone.
+                            if (metrics.validation.loss < earlyStoppingReferenceLoss - earlyStoppingMinDelta) {
+                                earlyStoppingReferenceLoss = metrics.validation.loss;
+                                staleValidationChecks = 0;
+                            } else if (epoch + 1 >= earlyStoppingMinEpochs) {
+                                // The patience window begins only after the
+                                // minimum training period has completed.
+                                staleValidationChecks++;
                             }
                         }
                     }
@@ -9182,6 +9354,19 @@
                         "| tokens trained:", tokensTrained
                     );
                 }
+
+                if (earlyStoppingActive && shouldEvaluate &&
+                    epoch + 1 >= earlyStoppingMinEpochs &&
+                    staleValidationChecks >= earlyStoppingPatience &&
+                    epoch + 1 < epochs) {
+                    stoppedEarly = true;
+                    stopReason = "Validation loss did not improve by at least " +
+                        earlyStoppingMinDelta + " for " + earlyStoppingPatience +
+                        " consecutive validation checks.";
+                    console.log("GEF early stopping triggered at epoch " + (epoch + 1) +
+                        ": " + stopReason);
+                    break;
+                }
             }
 
             // If an earlier epoch validated better than the last one, return
@@ -9222,7 +9407,9 @@
                     "(validation loss", bestValidationLoss + "), not the last epoch.");
             }
             console.log("Initial evaluated loss:", initialLoss);
+            console.log("Epochs completed:", epochsCompleted, "/", epochs);
             console.log("Tokens trained:", tokensTrained);
+            if (stoppedEarly) console.log("Training stopped early:", stopReason);
             console.log("Final evaluated loss:", finalLoss);
             console.log("Loss change:", finalLoss - initialLoss);
 
@@ -9272,9 +9459,10 @@
                 trainedModel,
                 modelName: trainedModel.identity.name,
                 epochs,
+                epochsCompleted,
                 learningRate,
                 bpttLength,
-                examplesTrained: sequences.length * epochs,
+                examplesTrained: sequences.length * epochsCompleted,
                 tokensTrained,
                 optimizer,
                 resumedAdam,
@@ -9283,6 +9471,17 @@
                 metricsHistory,
                 bestValidationLoss: validationSequences ? bestValidationLoss : null,
                 bestValidationEpoch,
+                earlyStopping: {
+                    enabled: earlyStoppingEnabled,
+                    active: earlyStoppingActive,
+                    patience: earlyStoppingPatience,
+                    minDelta: earlyStoppingMinDelta,
+                    minEpochs: earlyStoppingMinEpochs,
+                    staleValidationChecks,
+                    stopped: stoppedEarly,
+                    stopReason,
+                    evaluationInterval
+                },
                 adamStep: state.adam ? state.adam.step : 0,
                 kernel: wasmActive ? "wasm-simd" : "javascript",
                 batchSize,
@@ -9325,7 +9524,7 @@
                 warmupSteps,
                 learningRateHistory,
                 restoredBestCheckpoint: restoredBest,
-                returnedEpoch: restoredBest ? bestValidationEpoch : epochs,
+                returnedEpoch: restoredBest ? bestValidationEpoch : epochsCompleted,
                 lastEpochLoss,
                 initialLoss,
                 finalLoss,
@@ -10110,6 +10309,1464 @@
             };
         }
 
+        // =====================================================================
+        // ENGINE 11: GENERATION QUALITY EVALUATION
+        // ---------------------------------------------------------------------
+        // Measures what GEF actually GENERATES, not just how well it predicts
+        // the next token when handed the correct history. Everything here is
+        // read-only: it calls generateLanguageResponse() exactly as the
+        // "generate response" block does and never changes the model, the
+        // tokenizer, the vocabulary IDs, training, the optimizer or the
+        // generation algorithm.
+        //
+        //   run:      runGenerationTestSuite(model, vocabulary, suite, settings, label)
+        //   compare:  compareGenerationReports([baselineReport, candidateReport, ...])
+        //
+        // Scores here are surface checks (is the response empty, only
+        // punctuation, repetitive, never-ending, an echo of the prompt, ...).
+        // They are not evidence that GEF understands anything.
+        // =====================================================================
+
+        // 53-bit string hash (cyrb53) as hex. Used for reproducibility
+        // fingerprints, not for security.
+        evalHash(text) {
+            let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+
+            for (let i = 0; i < text.length; i++) {
+                const ch = text.charCodeAt(i);
+                h1 = Math.imul(h1 ^ ch, 2654435761);
+                h2 = Math.imul(h2 ^ ch, 1597334677);
+            }
+
+            h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+            h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+            h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+            h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+
+            return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+        }
+
+        // JSON with sorted keys, so equal data always hashes equally.
+        evalCanonical(value) {
+            if (value === null || value === undefined) return "null";
+            if (typeof value !== "object") return JSON.stringify(value);
+            if (Array.isArray(value)) return "[" + value.map(v => this.evalCanonical(v)).join(",") + "]";
+
+            return "{" + Object.keys(value).sort()
+                .filter(key => value[key] !== undefined)
+                .map(key => JSON.stringify(key) + ":" + this.evalCanonical(value[key]))
+                .join(",") + "}";
+        }
+
+        // Hash of every weight, so two checkpoints can be told apart exactly.
+        evalFingerprintModel(flat) {
+            let h1 = 0x9e3779b9, h2 = 0x85ebca6b;
+
+            for (const name of ["emb", "uW", "uR", "uB", "rW", "rR", "rB", "cW", "cR", "cB", "oW", "oB"]) {
+                const source = flat[name];
+                const array = source instanceof Float64Array ? source : Float64Array.from(source);
+                const words = new Uint32Array(array.buffer, array.byteOffset, array.length * 2);
+
+                for (let i = 0; i < words.length; i++) {
+                    h1 = Math.imul(h1 ^ words[i], 2654435761);
+                    h2 = Math.imul(h2 ^ (words[i] + i), 1597334677);
+                }
+
+                h1 = Math.imul(h1 ^ array.length, 2246822507);
+                h2 = Math.imul(h2 ^ array.length, 3266489909);
+            }
+
+            return (4294967296 * (2097151 & (h2 ^ (h1 >>> 15))) + ((h1 ^ (h2 >>> 13)) >>> 0)).toString(16);
+        }
+
+        evalSpeakerName(model) {
+            // Same rule the training data preparation uses for the assistant name.
+            return (model.identity && typeof model.identity.name === "string")
+                ? (this.tokenize(model.identity.name)[0] || "gef")
+                : "gef";
+        }
+
+        // --------------------------------------------------
+        // Test suite
+        // --------------------------------------------------
+
+        // The fixed default suite. Editing it changes its hash, so reports
+        // made with different suites are never silently compared.
+        // expectedAny lists are surface keyword checks only (any one of the
+        // words appearing in the response), and only where the answer is not
+        // a matter of opinion.
+        defaultGenerationSuite() {
+            const items = (category, rows) => rows.map((row, index) => {
+                const item = {
+                    id: category + "-" + String(index + 1).padStart(2, "0"),
+                    category,
+                    prompt: row[0]
+                };
+                if (row[1]) item.expectedAny = row[1];
+                return item;
+            });
+
+            return {
+                name: "GEF default generation suite",
+                version: "1",
+                description: "40 fixed prompts in 5 categories. Replace or extend it with your own suite " +
+                    "(same JSON shape). expectedAny is an optional list of words, any one of which " +
+                    "appearing in the response counts as a surface keyword hit.",
+                prompts: [].concat(
+                    items("basic_conversation", [
+                        ["hello"], ["hi how are you"], ["good morning"], ["what is your name"],
+                        ["who are you"], ["what can you do"], ["thank you"], ["goodbye"]
+                    ]),
+                    items("definitions", [
+                        ["what is an and gate"], ["what is an or gate"], ["what is a not gate"],
+                        ["what is a bit"], ["what is a byte"], ["what is a logic gate"],
+                        ["what is a truth table"], ["what is boolean algebra"]
+                    ]),
+                    items("factual_questions", [
+                        ["how many bits are in a byte", ["8", "eight"]],
+                        ["what does cpu stand for", ["central"]],
+                        ["what is the capital of france", ["paris"]],
+                        ["how many days are in a week", ["7", "seven"]],
+                        ["what color is the sky on a clear day", ["blue"]],
+                        ["what is two plus two", ["4", "four"]],
+                        ["what does ram stand for", ["random"]],
+                        ["which planet do we live on", ["earth"]]
+                    ]),
+                    items("logic_gate_explanations", [
+                        ["explain how an and gate works"], ["explain how an or gate works"],
+                        ["explain how a not gate works"], ["explain how a xor gate works"],
+                        ["what does a nand gate do"], ["why is the nand gate called universal"],
+                        ["what is the output of an and gate when both inputs are one", ["1", "one", "true", "high"]],
+                        ["describe the truth table of an or gate"]
+                    ]),
+                    items("simple_reasoning", [
+                        ["if a is one and b is zero what is a and b", ["0", "zero", "false"]],
+                        ["if a is one and b is zero what is a or b", ["1", "one", "true"]],
+                        ["what is not one", ["0", "zero", "false"]],
+                        ["which is bigger five or three", ["five", "5"]],
+                        ["if it rains the ground gets wet and it is raining so is the ground wet", ["yes", "wet"]],
+                        ["if all cats are animals and tom is a cat is tom an animal", ["yes", "animal"]],
+                        ["what comes after the number three", ["4", "four"]],
+                        ["if both inputs of an and gate are zero what is the output", ["0", "zero", "false", "low"]]
+                    ])
+                )
+            };
+        }
+
+        // Validates a suite and returns a clean copy with a content hash.
+        normalizeGenerationSuite(input) {
+            let source = input;
+            if (Array.isArray(source)) source = {name: "custom suite", version: "1", prompts: source};
+
+            if (!source || typeof source !== "object" || !Array.isArray(source.prompts) || source.prompts.length === 0) {
+                throw new Error('A generation suite must look like {"prompts":[{"category":"...","prompt":"..."}]} with at least one prompt.');
+            }
+
+            if (source.prompts.length > 500) {
+                throw new Error("A generation suite can hold at most 500 prompts.");
+            }
+
+            const seen = new Set();
+            const counters = new Map();
+            const prompts = source.prompts.map((raw, index) => {
+                if (!raw || typeof raw !== "object" || typeof raw.prompt !== "string" || !raw.prompt.trim()) {
+                    throw new Error("Suite prompt " + (index + 1) + " needs a non-empty prompt text.");
+                }
+
+                if (raw.prompt.length > 2000) {
+                    throw new Error("Suite prompt " + (index + 1) + " is longer than 2000 characters.");
+                }
+
+                const category = typeof raw.category === "string" && raw.category.trim()
+                    ? raw.category.trim().slice(0, 60) : "uncategorized";
+
+                let id = raw.id;
+                if (id === undefined || id === null || id === "") {
+                    const next = (counters.get(category) || 0) + 1;
+                    counters.set(category, next);
+                    id = category + "-" + String(next).padStart(2, "0");
+                }
+
+                id = String(id);
+                if (seen.has(id)) throw new Error('Suite prompt ids must be unique; "' + id + '" appears twice.');
+                seen.add(id);
+
+                const item = {id, category, prompt: raw.prompt.trim()};
+
+                if (raw.reference !== undefined && raw.reference !== null && raw.reference !== "") {
+                    if (typeof raw.reference !== "string") {
+                        throw new Error("Suite prompt " + id + ": reference must be text.");
+                    }
+                    item.reference = raw.reference.trim();
+                }
+
+                if (raw.expectedAny !== undefined && raw.expectedAny !== null) {
+                    if (!Array.isArray(raw.expectedAny) || raw.expectedAny.length === 0 ||
+                        raw.expectedAny.some(word => typeof word !== "string" || !word.trim())) {
+                        throw new Error("Suite prompt " + id + ": expectedAny must be a non-empty list of words.");
+                    }
+                    item.expectedAny = raw.expectedAny.map(word => word.trim().toLowerCase());
+                }
+
+                return item;
+            });
+
+            const suite = {
+                name: typeof source.name === "string" && source.name.trim() ? source.name.trim().slice(0, 100) : "custom suite",
+                version: source.version === undefined ? "1" : String(source.version).slice(0, 30),
+                prompts
+            };
+
+            if (source.recommendedSettings && typeof source.recommendedSettings === "object") {
+                suite.recommendedSettings = {...source.recommendedSettings};
+            }
+
+            suite.hash = this.evalHash(this.evalCanonical({
+                name: suite.name, version: suite.version, prompts: suite.prompts,
+                recommendedSettings: suite.recommendedSettings
+            }));
+
+            return suite;
+        }
+
+        // Builds a suite from training-style examples ({prompt, response}, or
+        // {text: "user: ... gef: ..."}). Examples are picked with a seeded
+        // shuffle, so the same seed always gives the same suite. The response
+        // becomes the reference, which enables the teacher-forced comparison.
+        buildGenerationSuiteFromDataset(dataset, count, seed, category, speaker) {
+            if (!Array.isArray(dataset) || dataset.length === 0) {
+                throw new Error("Dataset must be a non-empty array of examples.");
+            }
+
+            if (!Number.isInteger(count) || count < 1 || count > 500) {
+                throw new Error("Count must be a whole number from 1 to 500.");
+            }
+
+            if (!Number.isFinite(seed)) throw new Error("Seed must be a finite number.");
+
+            const label = typeof category === "string" && category.trim() ? category.trim().slice(0, 60) : "dataset";
+            const assistant = typeof speaker === "string" && speaker.trim() ? speaker.trim().toLowerCase() : "gef";
+            const escaped = assistant.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const textPattern = new RegExp("^\\s*user\\s*:\\s*([\\s\\S]*?)\\s*\\b" + escaped + "\\s*:\\s*([\\s\\S]*?)\\s*(?:\\buser\\s*:[\\s\\S]*)?$", "i");
+
+            const pairs = [];
+            let usedTemplate = null;
+
+            for (const sample of dataset) {
+                if (sample && typeof sample.prompt === "string" && typeof sample.response === "string" &&
+                    sample.prompt.trim() && sample.response.trim()) {
+                    pairs.push({prompt: sample.prompt.trim(), reference: sample.response.trim()});
+                    usedTemplate = usedTemplate || "{prompt}";
+                } else if (sample && typeof sample.text === "string") {
+                    const match = textPattern.exec(sample.text);
+                    if (match && match[1].trim() && match[2].trim()) {
+                        pairs.push({prompt: match[1].trim(), reference: match[2].trim()});
+                        usedTemplate = usedTemplate || "user: {prompt} {speaker}:";
+                    }
+                }
+            }
+
+            if (pairs.length === 0) {
+                throw new Error('No usable examples. Use {"prompt":"...","response":"..."} items, or {"text":"user: ... ' +
+                    assistant + ': ..."} items.');
+            }
+
+            const order = this.shuffleArray(pairs.map((_, i) => i), this.seededRandom(seed));
+            const chosen = order.slice(0, Math.min(count, pairs.length)).sort((a, b) => a - b);
+
+            return {
+                name: "suite from dataset",
+                version: "seed-" + seed,
+                description: "Prompts taken from " + chosen.length + " of " + pairs.length +
+                    " usable dataset examples. The reference is the dataset's own response.",
+                recommendedSettings: {promptTemplate: usedTemplate},
+                prompts: chosen.map((index, n) => ({
+                    id: label + "-" + String(n + 1).padStart(3, "0"),
+                    category: label,
+                    prompt: pairs[index].prompt,
+                    reference: pairs[index].reference
+                }))
+            };
+        }
+
+        // --------------------------------------------------
+        // Settings
+        // --------------------------------------------------
+        normalizeGenerationSettings(input, suite) {
+            const source = input === undefined || input === null ? {} : input;
+
+            if (typeof source !== "object" || Array.isArray(source)) {
+                throw new Error("Generation settings must be a JSON object.");
+            }
+
+            const allowed = ["maxTokens", "decoding", "temperature", "topK", "topP", "seed",
+                "promptTemplate", "traceDetail", "traceTopK", "quietConsole", "repetition"];
+
+            for (const key of Object.keys(source)) {
+                if (!allowed.includes(key)) {
+                    throw new Error('Unknown generation setting "' + key + '". Allowed: ' + allowed.join(", ") + ".");
+                }
+            }
+
+            const settings = {};
+
+            settings.maxTokens = source.maxTokens === undefined ? 50 : source.maxTokens;
+            if (!Number.isInteger(settings.maxTokens) || settings.maxTokens < 1 || settings.maxTokens > 512) {
+                throw new Error("maxTokens must be a whole number from 1 to 512.");
+            }
+
+            settings.decoding = source.decoding === undefined ? "greedy" : source.decoding;
+            if (settings.decoding !== "greedy" && settings.decoding !== "sampled") {
+                throw new Error('decoding must be "greedy" (the default, same as the generate response block) or "sampled".');
+            }
+
+            if (settings.decoding === "sampled") {
+                const sampling = this.normalizeSamplingOptions({
+                    temperature: source.temperature === undefined ? 0.8 : source.temperature,
+                    topK: source.topK, topP: source.topP
+                });
+                settings.temperature = sampling.temperature;
+                settings.topK = sampling.topK;
+                settings.topP = sampling.topP;
+                settings.seed = source.seed === undefined ? 12345 : source.seed;
+
+                if (!Number.isInteger(settings.seed) || settings.seed < 1) {
+                    throw new Error("seed must be a whole number of at least 1 so sampled runs are reproducible.");
+                }
+            } else if (source.temperature !== undefined || source.topK !== undefined ||
+                source.topP !== undefined || source.seed !== undefined) {
+                throw new Error('temperature, topK, topP and seed only apply when decoding is "sampled".');
+            }
+
+            // Template precedence: explicit setting, then the suite's own
+            // recommendation, then the standard "user: ... gef:" format.
+            let templateSource = "default";
+            let template = "user: {prompt} {speaker}:";
+
+            if (suite && suite.recommendedSettings && typeof suite.recommendedSettings.promptTemplate === "string") {
+                template = suite.recommendedSettings.promptTemplate;
+                templateSource = "suite";
+            }
+
+            if (source.promptTemplate !== undefined) {
+                template = source.promptTemplate;
+                templateSource = "settings";
+            }
+
+            if (typeof template !== "string" || !template.includes("{prompt}") || template.length > 500) {
+                throw new Error("promptTemplate must be text containing {prompt}. {speaker} is optional.");
+            }
+
+            settings.promptTemplate = template;
+            settings.promptTemplateSource = templateSource;
+
+            settings.traceDetail = source.traceDetail === undefined ? "full" : source.traceDetail;
+            if (!["full", "first-token-only", "off"].includes(settings.traceDetail)) {
+                throw new Error('traceDetail must be "full", "first-token-only" or "off".');
+            }
+
+            settings.traceTopK = source.traceTopK === undefined ? 3 : source.traceTopK;
+            if (!Number.isInteger(settings.traceTopK) || settings.traceTopK < 1 || settings.traceTopK > 10) {
+                throw new Error("traceTopK must be a whole number from 1 to 10.");
+            }
+
+            settings.quietConsole = source.quietConsole === undefined ? true : !!source.quietConsole;
+
+            const rep = source.repetition === undefined ? {} : source.repetition;
+            if (!rep || typeof rep !== "object" || Array.isArray(rep)) {
+                throw new Error("repetition must be an object of thresholds.");
+            }
+
+            const repAllowed = ["maxTokenRun", "repeatedBigramCount", "repeatedPhraseLength",
+                "repeatedPhraseCount", "dominantTokenFraction"];
+            for (const key of Object.keys(rep)) {
+                if (!repAllowed.includes(key)) {
+                    throw new Error('Unknown repetition threshold "' + key + '". Allowed: ' + repAllowed.join(", ") + ".");
+                }
+            }
+
+            settings.repetition = {
+                maxTokenRun: rep.maxTokenRun === undefined ? 3 : rep.maxTokenRun,
+                repeatedBigramCount: rep.repeatedBigramCount === undefined ? 3 : rep.repeatedBigramCount,
+                repeatedPhraseLength: rep.repeatedPhraseLength === undefined ? 3 : rep.repeatedPhraseLength,
+                repeatedPhraseCount: rep.repeatedPhraseCount === undefined ? 2 : rep.repeatedPhraseCount,
+                dominantTokenFraction: rep.dominantTokenFraction === undefined ? 0.5 : rep.dominantTokenFraction
+            };
+
+            for (const key of ["maxTokenRun", "repeatedBigramCount", "repeatedPhraseLength", "repeatedPhraseCount"]) {
+                if (!Number.isInteger(settings.repetition[key]) || settings.repetition[key] < 2) {
+                    throw new Error("repetition." + key + " must be a whole number of at least 2.");
+                }
+            }
+
+            if (!(settings.repetition.dominantTokenFraction > 0 && settings.repetition.dominantTokenFraction <= 1)) {
+                throw new Error("repetition.dominantTokenFraction must be above 0 and at most 1.");
+            }
+
+            // The subset that changes WHAT is generated (not how it is reported).
+            settings.generationHash = this.evalHash(this.evalCanonical({
+                maxTokens: settings.maxTokens, decoding: settings.decoding,
+                temperature: settings.temperature, topK: settings.topK, topP: settings.topP,
+                seed: settings.seed, promptTemplate: settings.promptTemplate
+            }));
+
+            return settings;
+        }
+
+        evalFillTemplate(template, prompt, speaker) {
+            return template.split("{prompt}").join(prompt).split("{speaker}").join(speaker);
+        }
+
+        // --------------------------------------------------
+        // Per-step diagnostics (read-only)
+        // --------------------------------------------------
+
+        // Looks at one next-token distribution without changing anything.
+        // Returns the top-k tokens (ordered by score, ties to the lowest ID,
+        // the same tie rule the greedy generator uses), entropy, P(EOS),
+        // P(UNK), and the rank/probability of the token that was chosen and
+        // of any "probe" tokens.
+        evalStepDiagnostics(logits, probs, V, vocabulary, topK, chosenID, probeIDs) {
+            const top = [];
+            let entropy = 0;
+
+            for (let id = 0; id < V; id++) {
+                if (id === 0 || id === 2) continue;
+
+                const p = probs[id];
+                if (p > 0) entropy -= p * Math.log(p);
+
+                const score = logits[id];
+                if (top.length < topK || score > logits[top[top.length - 1]]) {
+                    let position = top.length;
+                    while (position > 0 && score > logits[top[position - 1]]) position--;
+                    top.splice(position, 0, id);
+                    if (top.length > topK) top.pop();
+                }
+            }
+
+            const rankOf = target => {
+                if (target === 0 || target === 2 || target < 0 || target >= V) return null;
+                const targetScore = logits[target];
+                let rank = 1;
+
+                for (let id = 0; id < V; id++) {
+                    if (id === 0 || id === 2 || id === target) continue;
+                    if (logits[id] > targetScore || (logits[id] === targetScore && id < target)) rank++;
+                }
+
+                return rank;
+            };
+
+            const describe = (id, rank) => ({
+                rank,
+                token: vocabulary.tokens[id],
+                tokenID: id,
+                probability: probs[id]
+            });
+
+            const result = {
+                top: top.map((id, index) => describe(id, index + 1)),
+                entropy,
+                pEOS: probs[3],
+                pUNK: probs[1],
+                top1Probability: probs[top[0]],
+                top1Margin: top.length > 1 ? probs[top[0]] - probs[top[1]] : probs[top[0]],
+                chosen: null,
+                probes: null
+            };
+
+            if (chosenID !== null && chosenID !== undefined) {
+                result.chosen = describe(chosenID, rankOf(chosenID));
+            }
+
+            if (probeIDs && probeIDs.length) {
+                result.probes = probeIDs.map(id => describe(id, rankOf(id)));
+            }
+
+            return result;
+        }
+
+        // Re-reads the model's raw next-token distribution at every step of a
+        // generation that already happened. It feeds the prompt and the tokens
+        // that generateLanguageResponse() actually returned through the same
+        // GRU primitives, so the distributions are exactly the ones the
+        // generator saw. Nothing here selects tokens or changes any state.
+        evalReplayGeneration(f, vocabulary, promptIDs, generatedIDs, includeEOSStep, topK, keepTrace, probeIDs) {
+            const V = f.V, H = f.H;
+            const ws = this.createStepBuffers(H, 2);
+            const logits = new Float64Array(V);
+            const probs = new Float64Array(V);
+            let step = 0;
+            let slot = 0;
+
+            const advance = tokenID => {
+                const s = step & 1;
+                this.gruStepFlat(
+                    f, tokenID,
+                    step === 0 ? ws.zero : ws.Hs,
+                    step === 0 ? 0 : ((step - 1) & 1) * H,
+                    ws, s
+                );
+                step++;
+                return s;
+            };
+
+            for (let i = 0; i < promptIDs.length; i++) slot = advance(promptIDs[i]);
+            if (promptIDs.length === 0) slot = 0;
+
+            const steps = generatedIDs.length + (includeEOSStep ? 1 : 0);
+            const trace = [];
+            let firstToken = null;
+            let laterSteps = 0, divertedLaterSteps = 0;
+            let firstChosenRank = null;
+
+            for (let i = 0; i < Math.max(steps, 1); i++) {
+                this.logitsFlat(f, ws.Hs, slot * H, logits);
+                this.softmaxFlat(logits, probs, V);
+
+                const chosenID = i < steps ? (i < generatedIDs.length ? generatedIDs[i] : 3) : null;
+                const info = this.evalStepDiagnostics(
+                    logits, probs, V, vocabulary, i === 0 ? 5 : topK, chosenID, i === 0 ? probeIDs : null
+                );
+
+                if (i === 0) {
+                    firstToken = {
+                        top5: info.top,
+                        probabilityOfEOS: info.pEOS,
+                        probabilityOfUNK: info.pUNK,
+                        top1Probability: info.top1Probability,
+                        top1Margin: info.top1Margin,
+                        entropyNats: info.entropy,
+                        effectiveChoices: Math.exp(info.entropy),
+                        referenceFirstToken: info.probes ? info.probes[0] : null
+                    };
+                    if (info.chosen) firstChosenRank = info.chosen.rank;
+                }
+
+                if (info.chosen) {
+                    if (i >= 1) {
+                        laterSteps++;
+                        if (info.chosen.rank > 1) divertedLaterSteps++;
+                    }
+
+                    if (keepTrace) {
+                        trace.push({
+                            step: i,
+                            chosenToken: info.chosen.token,
+                            chosenTokenID: info.chosen.tokenID,
+                            chosenProbability: info.chosen.probability,
+                            chosenRank: info.chosen.rank,
+                            rawTop: info.top.map(t => ({token: t.token, tokenID: t.tokenID, probability: t.probability})),
+                            probabilityOfEOS: info.pEOS,
+                            entropyNats: info.entropy
+                        });
+                    }
+                }
+
+                if (i < generatedIDs.length && i + 1 < steps) slot = advance(generatedIDs[i]);
+            }
+
+            return {
+                firstToken, trace, firstChosenRank,
+                stepStats: {steps, laterSteps, divertedLaterSteps}
+            };
+        }
+
+        // Teacher forcing: hand the model the prompt and the REFERENCE
+        // response, and measure how well it predicts each reference token
+        // (then EOS). This is what the training/validation loss measures; it
+        // is the number to put next to the free-running result.
+        evalTeacherForced(f, vocabulary, promptIDs, referenceIDs) {
+            const V = f.V, H = f.H;
+            const ws = this.createStepBuffers(H, 2);
+            const logits = new Float64Array(V);
+            let step = 0;
+            let slot = 0;
+
+            const advance = tokenID => {
+                const s = step & 1;
+                this.gruStepFlat(
+                    f, tokenID,
+                    step === 0 ? ws.zero : ws.Hs,
+                    step === 0 ? 0 : ((step - 1) & 1) * H,
+                    ws, s
+                );
+                step++;
+                return s;
+            };
+
+            for (let i = 0; i < promptIDs.length; i++) slot = advance(promptIDs[i]);
+
+            const targets = referenceIDs.concat([3]);
+            let total = 0, correct = 0, firstLoss = null, eosLoss = null;
+
+            for (let i = 0; i < targets.length; i++) {
+                this.logitsFlat(f, ws.Hs, slot * H, logits);
+
+                const target = targets[i];
+                const loss = this.crossEntropyFromLogits(logits, V, target);
+                total += loss;
+                if (i === 0) firstLoss = loss;
+                if (i === targets.length - 1) eosLoss = loss;
+
+                let best = -1, bestScore = -Infinity;
+                for (let id = 0; id < V; id++) {
+                    if (id === 0 || id === 2) continue;
+                    if (logits[id] > bestScore) { bestScore = logits[id]; best = id; }
+                }
+                if (best === target) correct++;
+
+                if (i < targets.length - 1) slot = advance(target);
+            }
+
+            return {
+                targetTokenCount: targets.length,
+                meanLoss: total / targets.length,
+                top1Accuracy: correct / targets.length,
+                firstTokenLoss: firstLoss,
+                eosLoss
+            };
+        }
+
+        // --------------------------------------------------
+        // Text / repetition analysis
+        // --------------------------------------------------
+        evalIsPunctuation(token) {
+            return /^[^\p{L}\p{N}]+$/u.test(token);
+        }
+
+        evalAnalyzeRepetition(tokens, promptTokens, thresholds) {
+            const n = tokens.length;
+            const unigram = new Map();
+            let longestRun = n > 0 ? 1 : 0, run = 1, runToken = n > 0 ? tokens[0] : null, longestRunToken = runToken;
+
+            for (let i = 0; i < n; i++) {
+                unigram.set(tokens[i], (unigram.get(tokens[i]) || 0) + 1);
+
+                if (i > 0) {
+                    if (tokens[i] === tokens[i - 1]) {
+                        run++;
+                        if (run > longestRun) { longestRun = run; longestRunToken = tokens[i]; }
+                    } else {
+                        run = 1;
+                    }
+                }
+            }
+
+            let dominantToken = null, dominantCount = 0;
+            for (const [token, count] of unigram) {
+                if (count > dominantCount) { dominantCount = count; dominantToken = token; }
+            }
+
+            const repeatedPhrases = [];
+            let maxBigramCount = n >= 2 ? 1 : 0;
+            let uniqueBigrams = 0;
+
+            for (let length = 2; length <= Math.min(6, n); length++) {
+                const counts = new Map();
+                for (let i = 0; i + length <= n; i++) {
+                    const key = tokens.slice(i, i + length).join(" ");
+                    counts.set(key, (counts.get(key) || 0) + 1);
+                }
+
+                if (length === 2) {
+                    uniqueBigrams = counts.size;
+                    for (const count of counts.values()) if (count > maxBigramCount) maxBigramCount = count;
+                }
+
+                for (const [phrase, count] of counts) {
+                    if (count >= 2) repeatedPhrases.push({phrase, length, count});
+                }
+            }
+
+            repeatedPhrases.sort((a, b) => (b.count * b.length) - (a.count * a.length) || b.length - a.length);
+
+            const reasons = [];
+            if (longestRun >= thresholds.maxTokenRun) {
+                reasons.push("token \"" + longestRunToken + "\" repeated " + longestRun + " times in a row");
+            }
+            if (maxBigramCount >= thresholds.repeatedBigramCount) {
+                reasons.push("a two-token phrase occurs " + maxBigramCount + " times");
+            }
+            const phrase = repeatedPhrases.find(p => p.length >= thresholds.repeatedPhraseLength &&
+                p.count >= thresholds.repeatedPhraseCount);
+            if (phrase) {
+                reasons.push("the " + phrase.length + "-token phrase \"" + phrase.phrase + "\" occurs " + phrase.count + " times");
+            }
+            if (n >= 8 && dominantCount / n >= thresholds.dominantTokenFraction) {
+                reasons.push("token \"" + dominantToken + "\" makes up " + Math.round(100 * dominantCount / n) + "% of the response");
+            }
+
+            // How much of the response is lifted straight from the prompt?
+            const promptSet = new Set(promptTokens);
+            let overlapping = 0;
+            for (const token of tokens) if (promptSet.has(token)) overlapping++;
+
+            let longestEcho = 0;
+            if (n > 0 && promptTokens.length > 0) {
+                let previous = new Array(promptTokens.length + 1).fill(0);
+                for (let i = 1; i <= n; i++) {
+                    const current = new Array(promptTokens.length + 1).fill(0);
+                    for (let j = 1; j <= promptTokens.length; j++) {
+                        if (tokens[i - 1] === promptTokens[j - 1]) {
+                            current[j] = previous[j - 1] + 1;
+                            if (current[j] > longestEcho) longestEcho = current[j];
+                        }
+                    }
+                    previous = current;
+                }
+            }
+
+            return {
+                tokenCount: n,
+                uniqueTokens: unigram.size,
+                distinct1: n > 0 ? unigram.size / n : null,
+                distinct2: n >= 2 ? uniqueBigrams / (n - 1) : null,
+                longestTokenRun: longestRun,
+                dominantToken,
+                dominantTokenFraction: n > 0 ? dominantCount / n : null,
+                maxBigramCount,
+                repeatedPhrases: repeatedPhrases.slice(0, 5),
+                excessive: reasons.length > 0,
+                reasons,
+                promptTokenOverlap: n > 0 ? overlapping / n : null,
+                longestPromptEchoRun: longestEcho
+            };
+        }
+
+        // Bag-of-tokens F1 between two token lists (surface overlap only).
+        evalTokenF1(candidate, reference) {
+            if (candidate.length === 0 || reference.length === 0) return 0;
+
+            const counts = new Map();
+            for (const token of reference) counts.set(token, (counts.get(token) || 0) + 1);
+
+            let overlap = 0;
+            for (const token of candidate) {
+                const left = counts.get(token) || 0;
+                if (left > 0) { overlap++; counts.set(token, left - 1); }
+            }
+
+            if (overlap === 0) return 0;
+            const precision = overlap / candidate.length;
+            const recall = overlap / reference.length;
+            return 2 * precision * recall / (precision + recall);
+        }
+
+        // --------------------------------------------------
+        // One prompt
+        // --------------------------------------------------
+        evalRunOnePrompt(item, index, ctx) {
+            const {model, vocabulary, f, settings, speaker, vocabMap} = ctx;
+            const fullPrompt = this.evalFillTemplate(settings.promptTemplate, item.prompt, speaker);
+
+            // Exactly what generateLanguageResponse() does to the prompt.
+            const encodedIDs = this.encodeTextToIDs(fullPrompt, vocabulary);
+            const promptIDs = encodedIDs.slice();
+            if (promptIDs[promptIDs.length - 1] === 3) promptIDs.pop();
+            const promptTokens = promptIDs.map(id => vocabulary.tokens[id]);
+            const unknownWords = Array.from(new Set(
+                this.tokenize(fullPrompt).filter(word => !vocabMap.has(word))
+            ));
+
+            // The real generation call, with the same arguments the
+            // "generate response" blocks pass.
+            let options;
+            if (settings.decoding === "sampled") {
+                options = {
+                    sampling: true, temperature: settings.temperature,
+                    topK: settings.topK, topP: settings.topP,
+                    seed: 1 + ((settings.seed + (index + 1) * 7919) % 2147483646)
+                };
+            }
+
+            const started = now();
+            let result;
+            const savedLog = console.log, savedWarn = console.warn;
+
+            if (settings.quietConsole) { console.log = () => {}; console.warn = () => {}; }
+            try {
+                result = this.generateLanguageResponse(fullPrompt, model, vocabulary, settings.maxTokens, options);
+            } finally {
+                console.log = savedLog;
+                console.warn = savedWarn;
+            }
+            const generationMs = now() - started;
+
+            const generatedIDs = result.tokenIDs.slice();
+            const generatedTokens = generatedIDs.map(id => vocabulary.tokens[id]);
+            const stopReason = result.stoppedByEOS
+                ? (generatedIDs.length === 0 ? "immediate_eos" : "eos")
+                : (result.stoppedByRepetitionGuard ? "repetition_guard" : "max_tokens");
+
+            // Reference-based probes (only when the suite supplies a reference).
+            let referenceIDs = null, referenceTokens = null;
+            if (item.reference) {
+                referenceTokens = this.tokenize(item.reference);
+                referenceIDs = referenceTokens.map(word => vocabMap.has(word) ? vocabMap.get(word) : 1);
+            }
+
+            const replay = this.evalReplayGeneration(
+                f, vocabulary, promptIDs, generatedIDs, result.stoppedByEOS,
+                settings.traceTopK, settings.traceDetail === "full",
+                referenceIDs && referenceIDs.length ? [referenceIDs[0]] : null
+            );
+
+            // Greedy decoding must start with the model's own top choice: no
+            // penalty or ban exists yet at step 0. If this ever disagrees, the
+            // diagnostics and the generator are no longer looking at the same
+            // thing, and the report says so.
+            let consistency = {checked: false, firstTokenMatchesRawTop1: null};
+            if (settings.decoding === "greedy" && replay.firstChosenRank !== null) {
+                consistency = {checked: true, firstTokenMatchesRawTop1: replay.firstChosenRank === 1};
+            }
+
+            const repetition = this.evalAnalyzeRepetition(generatedTokens, promptTokens, settings.repetition);
+            const unknownCount = generatedIDs.filter(id => id === 1).length;
+            const allPunctuation = generatedTokens.length > 0 && generatedTokens.every(t => this.evalIsPunctuation(t));
+            const unknownFraction = generatedTokens.length ? unknownCount / generatedTokens.length : 0;
+
+            const flags = {
+                emptyResponse: generatedIDs.length === 0,
+                immediateEOS: stopReason === "immediate_eos",
+                repetitionGuardEmptied: generatedIDs.length === 0 && result.stoppedByRepetitionGuard,
+                punctuationOnly: allPunctuation,
+                veryShort: generatedIDs.length > 0 && generatedIDs.length <= 2,
+                unknownHeavy: unknownFraction >= 0.3,
+                excessiveRepetition: repetition.excessive,
+                echoesPrompt: repetition.longestPromptEchoRun >= 4,
+                repetitionGuardStopped: result.stoppedByRepetitionGuard,
+                hitTokenLimitWithoutEOS: stopReason === "max_tokens"
+            };
+
+            const failureFlags = Object.keys(flags).filter(name => flags[name]);
+
+            const out = {
+                id: item.id,
+                category: item.category,
+                prompt: item.prompt,
+                fullPrompt,
+                encoding: {
+                    encodedTokenIDs: encodedIDs,
+                    fedTokenIDs: promptIDs,
+                    fedTokens: promptTokens,
+                    fedTokenCount: promptIDs.length,
+                    unknownTokenCount: promptIDs.filter(id => id === 1).length,
+                    unknownWords
+                },
+                firstToken: replay.firstToken,
+                generation: {
+                    tokenIDs: generatedIDs,
+                    tokens: generatedTokens,
+                    text: result.text,
+                    tokenCount: generatedIDs.length,
+                    stoppedByEOS: !!result.stoppedByEOS,
+                    stoppedByRepetitionGuard: !!result.stoppedByRepetitionGuard,
+                    repetitionGuardRemovedTokens: result.stoppedByRepetitionGuard ? 6 : 0,
+                    stopReason,
+                    unknownTokenCount: unknownCount
+                },
+                repetition,
+                flags,
+                failureFlags,
+                flagFree: failureFlags.length === 0,
+                stepStats: replay.stepStats,
+                consistency,
+                trace: settings.traceDetail === "full" ? replay.trace : null,
+                timing: {generationMs}
+            };
+
+            if (item.reference) {
+                const forced = referenceIDs.length
+                    ? this.evalTeacherForced(f, vocabulary, promptIDs, referenceIDs) : null;
+                let divergence = null;
+                const limit = Math.min(generatedTokens.length, referenceTokens.length);
+                for (let i = 0; i < limit; i++) {
+                    if (generatedTokens[i] !== referenceTokens[i] &&
+                        !(generatedIDs[i] === 1 && referenceIDs[i] === 1)) { divergence = i; break; }
+                }
+                if (divergence === null && generatedTokens.length !== referenceTokens.length) divergence = limit;
+
+                const exact = generatedTokens.length === referenceTokens.length && divergence === null;
+
+                out.reference = {
+                    text: item.reference,
+                    tokens: referenceTokens,
+                    tokenIDs: referenceIDs,
+                    unknownTokenCount: referenceIDs.filter(id => id === 1).length,
+                    exactMatch: exact,
+                    tokenF1: this.evalTokenF1(generatedTokens, referenceTokens),
+                    firstDivergenceIndex: divergence,
+                    firstReferenceToken: replay.firstToken.referenceFirstToken,
+                    teacherForced: forced,
+                    note: "tokenF1 and exactMatch are surface overlap with one reference answer. " +
+                        "teacherForced is what the training/validation loss measures."
+                };
+                delete out.firstToken.referenceFirstToken;
+            } else {
+                delete out.firstToken.referenceFirstToken;
+            }
+
+            if (item.expectedAny) {
+                const present = new Set(generatedTokens);
+                const found = item.expectedAny.filter(word => {
+                    const parts = this.tokenize(word);
+                    if (parts.length <= 1) return present.has(parts[0]);
+                    for (let i = 0; i + parts.length <= generatedTokens.length; i++) {
+                        if (parts.every((part, k) => generatedTokens[i + k] === part)) return true;
+                    }
+                    return false;
+                });
+
+                out.keywords = {
+                    expectedAny: item.expectedAny,
+                    found,
+                    hit: found.length > 0,
+                    expectedInVocabulary: item.expectedAny.filter(word => this.tokenize(word).every(p => vocabMap.has(p))),
+                    note: "Surface keyword check only: a hit does not show understanding, a miss does not show its absence."
+                };
+            }
+
+            return out;
+        }
+
+        // --------------------------------------------------
+        // Summaries and findings
+        // --------------------------------------------------
+        evalSummarize(results, settings) {
+            const ok = results.filter(r => !r.error);
+            const n = ok.length;
+            const mean = list => {
+                const values = list.filter(x => x !== null && x !== undefined && Number.isFinite(x));
+                return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+            };
+            const rate = predicate => (n ? ok.filter(predicate).length / n : null);
+            const median = list => {
+                if (!list.length) return null;
+                const sorted = list.slice().sort((a, b) => a - b);
+                const mid = sorted.length >> 1;
+                return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+            };
+
+            const counts = ok.map(r => r.generation.tokenCount);
+            const firstTokenName = r => (r.generation.tokenCount > 0 ? r.generation.tokens[0]
+                : (r.generation.stopReason === "immediate_eos" ? "<EOS>" : "<none>"));
+
+            const modes = new Map();
+            for (const r of ok) modes.set(firstTokenName(r), (modes.get(firstTokenName(r)) || 0) + 1);
+            const firstTokenModes = Array.from(modes, ([token, count]) => ({token, count, share: count / n}))
+                .sort((a, b) => b.count - a.count || (a.token < b.token ? -1 : 1)).slice(0, 5);
+
+            const texts = new Map();
+            for (const r of ok) {
+                const key = r.generation.text.trim().toLowerCase();
+                if (!texts.has(key)) texts.set(key, []);
+                texts.get(key).push(r.id);
+            }
+            const textGroups = Array.from(texts, ([text, ids]) => ({text, count: ids.length, promptIDs: ids}))
+                .sort((a, b) => b.count - a.count || (a.text < b.text ? -1 : 1));
+            const identicalResponseGroups = textGroups.filter(g => g.count >= 2).slice(0, 10);
+
+            let laterSteps = 0, diverted = 0;
+            for (const r of ok) {
+                laterSteps += r.stepStats.laterSteps;
+                diverted += r.stepStats.divertedLaterSteps;
+            }
+
+            const withRef = ok.filter(r => r.reference && r.reference.teacherForced);
+            const withKeywords = ok.filter(r => r.keywords);
+
+            const metrics = {
+                promptCount: n,
+                meanPromptTokens: mean(ok.map(r => r.encoding.fedTokenCount)),
+                promptsWithUnknownWordsRate: rate(r => r.encoding.unknownWords.length > 0),
+                meanGeneratedTokens: mean(counts),
+                medianGeneratedTokens: median(counts),
+                emptyResponseRate: rate(r => r.flags.emptyResponse),
+                immediateEOSRate: rate(r => r.flags.immediateEOS),
+                punctuationOnlyRate: rate(r => r.flags.punctuationOnly),
+                veryShortRate: rate(r => r.flags.veryShort),
+                stoppedByEOSRate: rate(r => r.generation.stoppedByEOS),
+                hitTokenLimitWithoutEOSRate: rate(r => r.flags.hitTokenLimitWithoutEOS),
+                repetitionGuardStopRate: rate(r => r.flags.repetitionGuardStopped),
+                excessiveRepetitionRate: rate(r => r.flags.excessiveRepetition),
+                unknownHeavyRate: rate(r => r.flags.unknownHeavy),
+                echoesPromptRate: rate(r => r.flags.echoesPrompt),
+                flagFreeRate: rate(r => r.flagFree),
+                meanDistinct1: mean(ok.map(r => r.repetition.distinct1)),
+                meanDistinct2: mean(ok.map(r => r.repetition.distinct2)),
+                distinctResponseRatio: n ? texts.size / n : null,
+                mostCommonResponseShare: n ? textGroups[0].count / n : null,
+                firstTokenModeShare: n ? firstTokenModes[0].count / n : null,
+                meanFirstTokenPEOS: mean(ok.map(r => r.firstToken.probabilityOfEOS)),
+                meanFirstTokenTop1Probability: mean(ok.map(r => r.firstToken.top1Probability)),
+                meanFirstTokenEntropy: mean(ok.map(r => r.firstToken.entropyNats)),
+                meanFirstTokenMargin: mean(ok.map(r => r.firstToken.top1Margin)),
+                penaltyDivertedStepRate: settings.decoding === "greedy" && laterSteps > 0 ? diverted / laterSteps : null,
+                referencePromptCount: withRef.length,
+                meanTeacherForcedLoss: mean(withRef.map(r => r.reference.teacherForced.meanLoss)),
+                meanTeacherForcedTop1Accuracy: mean(withRef.map(r => r.reference.teacherForced.top1Accuracy)),
+                meanTokenF1: mean(withRef.map(r => r.reference.tokenF1)),
+                exactMatchRate: withRef.length ? withRef.filter(r => r.reference.exactMatch).length / withRef.length : null,
+                meanFirstTokenReferenceRank: mean(withRef.map(r => (r.reference.firstReferenceToken
+                    ? r.reference.firstReferenceToken.rank : null))),
+                keywordPromptCount: withKeywords.length,
+                keywordHitRate: withKeywords.length ? withKeywords.filter(r => r.keywords.hit).length / withKeywords.length : null
+            };
+
+            return {metrics, firstTokenModes, mostCommonResponse: n ? textGroups[0] : null, identicalResponseGroups};
+        }
+
+        evalBuildFindings(summary, byCategory, results, settings) {
+            const m = summary.metrics;
+            const findings = [];
+            const pct = x => Math.round(x * 100) + "%";
+            const add = (id, severity, statement, evidence) => findings.push({id, severity, statement, evidence});
+            const n = m.promptCount;
+
+            if (n === 0) {
+                add("no_results", "notable", "No prompt produced a result, so nothing can be concluded.", {});
+                return findings;
+            }
+
+            const mismatches = results.filter(r => !r.error && r.consistency.checked && !r.consistency.firstTokenMatchesRawTop1);
+            if (mismatches.length) {
+                add("diagnostic_mismatch", "notable",
+                    "For " + mismatches.length + " prompt(s) the first generated token was not the model's own top choice, " +
+                    "although greedy decoding has no penalty at step 0. The first-token diagnostics for these prompts " +
+                    "may not describe what the generator saw; check them before trusting this report.",
+                    {promptIDs: mismatches.map(r => r.id)});
+            }
+
+            const top = summary.firstTokenModes[0];
+            if (n >= 5 && top.share >= 0.5) {
+                add("first_token_collapse", "notable",
+                    top.count + " of " + n + " responses (" + pct(top.share) + ") start with \"" + top.token +
+                    "\", whatever the prompt.", {firstTokenModes: summary.firstTokenModes});
+            }
+
+            if (n >= 5 && m.distinctResponseRatio < 0.5) {
+                add("repeated_identical_responses", "notable",
+                    "The " + n + " prompts produced only " + Math.round(m.distinctResponseRatio * n) +
+                    " distinct responses. The most common response \"" + summary.mostCommonResponse.text +
+                    "\" was given to " + summary.mostCommonResponse.count + " prompts.",
+                    {groups: summary.identicalResponseGroups.slice(0, 3)});
+            }
+
+            if (m.punctuationOnlyRate >= 0.15) {
+                add("punctuation_only_responses", "notable",
+                    pct(m.punctuationOnlyRate) + " of responses contain nothing but punctuation.",
+                    {rate: m.punctuationOnlyRate, promptIDs: results.filter(r => !r.error && r.flags.punctuationOnly).map(r => r.id).slice(0, 20)});
+            }
+
+            if (m.immediateEOSRate >= 0.15) {
+                add("immediate_eos", "notable",
+                    pct(m.immediateEOSRate) + " of responses ended immediately (EOS as the very first token). " +
+                    "Mean first-step probability of EOS: " + (m.meanFirstTokenPEOS === null ? "n/a" : m.meanFirstTokenPEOS.toFixed(3)) + ".",
+                    {rate: m.immediateEOSRate});
+            }
+
+            if (m.excessiveRepetitionRate >= 0.15) {
+                add("excessive_repetition", "notable",
+                    pct(m.excessiveRepetitionRate) + " of responses repeat tokens or phrases beyond the report's thresholds.",
+                    {rate: m.excessiveRepetitionRate, thresholds: settings.repetition});
+            }
+
+            if (m.hitTokenLimitWithoutEOSRate >= 0.3) {
+                add("does_not_stop", "notable",
+                    pct(m.hitTokenLimitWithoutEOSRate) + " of responses ran to the " + settings.maxTokens +
+                    "-token limit without ever producing EOS.", {rate: m.hitTokenLimitWithoutEOSRate});
+            }
+
+            if (m.penaltyDivertedStepRate !== null && m.penaltyDivertedStepRate >= 0.1) {
+                add("generation_rules_override_model", "notable",
+                    pct(m.penaltyDivertedStepRate) + " of generation steps after the first chose a token that was NOT the " +
+                    "model's own top choice. In greedy mode only the repetition penalty and the repeated-trigram ban can do that, " +
+                    "so the generation rules, not the learned weights, decided these tokens.",
+                    {rate: m.penaltyDivertedStepRate});
+            }
+
+            if (m.promptsWithUnknownWordsRate >= 0.15) {
+                add("prompt_words_outside_vocabulary", "notable",
+                    pct(m.promptsWithUnknownWordsRate) + " of prompts contain words that are not in the vocabulary, " +
+                    "so the model sees them only as <UNK>.",
+                    {promptIDs: results.filter(r => !r.error && r.encoding.unknownWords.length).map(r => ({id: r.id, words: r.encoding.unknownWords})).slice(0, 20)});
+            }
+
+            if (m.unknownHeavyRate >= 0.1) {
+                add("unknown_tokens_in_responses", "notable",
+                    pct(m.unknownHeavyRate) + " of responses are at least 30% <UNK> tokens.", {rate: m.unknownHeavyRate});
+            }
+
+            if (m.echoesPromptRate >= 0.15) {
+                add("echoes_prompt", "notable",
+                    pct(m.echoesPromptRate) + " of responses contain a run of 4 or more tokens copied directly from the prompt.",
+                    {rate: m.echoesPromptRate});
+            }
+
+            if (m.referencePromptCount > 0 && m.exactMatchRate !== null) {
+                const gap = m.meanTokenF1 !== null && m.meanTokenF1 < 0.3;
+                add("teacher_forced_vs_free_running", gap ? "notable" : "info",
+                    "On " + m.referencePromptCount + " prompts with reference answers: given the correct history, mean loss is " +
+                    m.meanTeacherForcedLoss.toFixed(3) + " (top-1 token accuracy " + pct(m.meanTeacherForcedTop1Accuracy) +
+                    "). Generating freely, the response equals the reference in " + pct(m.exactMatchRate) +
+                    " of prompts, with mean token F1 " + m.meanTokenF1.toFixed(3) + ". Mean rank of the reference's first token at step 0: " +
+                    (m.meanFirstTokenReferenceRank === null ? "n/a" : m.meanFirstTokenReferenceRank.toFixed(1)) + ".",
+                    {meanTeacherForcedLoss: m.meanTeacherForcedLoss, meanTeacherForcedTop1Accuracy: m.meanTeacherForcedTop1Accuracy,
+                        exactMatchRate: m.exactMatchRate, meanTokenF1: m.meanTokenF1,
+                        meanFirstTokenReferenceRank: m.meanFirstTokenReferenceRank});
+            }
+
+            const cats = Object.keys(byCategory).filter(c => byCategory[c].metrics.promptCount >= 3);
+            if (cats.length >= 2) {
+                const ranked = cats.map(c => ({category: c, flagFreeRate: byCategory[c].metrics.flagFreeRate}))
+                    .sort((a, b) => b.flagFreeRate - a.flagFreeRate);
+                const best = ranked[0], worst = ranked[ranked.length - 1];
+                if (best.flagFreeRate - worst.flagFreeRate >= 0.3) {
+                    add("category_differences", "notable",
+                        "Surface behavior differs by category: \"" + best.category + "\" has " + pct(best.flagFreeRate) +
+                        " flag-free responses, \"" + worst.category + "\" has " + pct(worst.flagFreeRate) + ".",
+                        {categories: ranked});
+                }
+            }
+
+            if (!findings.some(f => f.severity === "notable")) {
+                add("no_threshold_crossed", "info",
+                    "No surface failure crossed its reporting threshold on this suite. This says nothing about whether " +
+                    "the responses are correct or meaningful; read the responses themselves.", {});
+            }
+
+            return findings;
+        }
+
+        // --------------------------------------------------
+        // Running a suite
+        // --------------------------------------------------
+        async runGenerationTestSuite(model, vocabulary, suiteInput, settingsInput, label) {
+            this.validateSequenceModel(model);
+            this.validateVocabulary(vocabulary);
+            this.checkVocabularyMatchesModel(vocabulary, model, "The supplied vocabulary does not match the model.");
+
+            const suite = this.normalizeGenerationSuite(
+                suiteInput === undefined || suiteInput === null ? this.defaultGenerationSuite() : suiteInput
+            );
+            const settings = this.normalizeGenerationSettings(settingsInput, suite);
+            const f = this.getFlat(model);
+            const vocabMap = this.vocabularyMap(vocabulary);
+            const speaker = this.evalSpeakerName(model);
+            const ctx = {model, vocabulary, f, settings, speaker, vocabMap};
+            const clock = {last: now(), yielded: 0};
+            const startedAt = now();
+            const results = [];
+
+            for (let i = 0; i < suite.prompts.length; i++) {
+                const item = suite.prompts[i];
+
+                try {
+                    results.push(this.evalRunOnePrompt(item, i, ctx));
+                } catch (error) {
+                    results.push({
+                        id: item.id, category: item.category, prompt: item.prompt,
+                        error: error && error.message ? error.message : "Unknown error"
+                    });
+                }
+
+                await this.maybeYield(clock);
+            }
+
+            const summary = this.evalSummarize(results, settings);
+            const categories = Array.from(new Set(suite.prompts.map(p => p.category)));
+            const byCategory = {};
+            for (const category of categories) {
+                byCategory[category] = this.evalSummarize(results.filter(r => r.category === category), settings);
+            }
+
+            const findings = this.evalBuildFindings(summary, byCategory, results, settings);
+            const categoryCounts = {};
+            for (const p of suite.prompts) categoryCounts[p.category] = (categoryCounts[p.category] || 0) + 1;
+
+            const fingerprint = this.evalFingerprintModel(f);
+            const resultsHash = this.evalHash(this.evalCanonical(results.map(r => (r.error
+                ? {id: r.id, error: true}
+                : {id: r.id, ids: r.generation.tokenIDs, stop: r.generation.stopReason,
+                    first: r.firstToken.top5.map(t => t.tokenID)}))));
+
+            return {
+                schema: "gef.generationReport",
+                schemaVersion: 1,
+                evaluationEngine: GENERATION_EVAL_VERSION,
+                label: typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : "unlabeled",
+                generatedAt: new Date().toISOString(),
+                generationFunction: "generateLanguageResponse (unmodified; called exactly as the generate response blocks call it)",
+                model: {
+                    name: model.identity && typeof model.identity.name === "string" ? model.identity.name : "Unnamed model",
+                    speakerMarker: speaker,
+                    vocabularySize: model.vocabularySize,
+                    embeddingDimensions: model.embeddingDimensions,
+                    hiddenSize: model.hiddenSize,
+                    optimizerStep: model.optimizer && Number.isInteger(model.optimizer.step) ? model.optimizer.step : null,
+                    weightFingerprint: fingerprint
+                },
+                suite: {
+                    name: suite.name, version: suite.version, hash: suite.hash,
+                    promptCount: suite.prompts.length, categories: categoryCounts
+                },
+                settings,
+                reproducibility: {
+                    suiteHash: suite.hash,
+                    generationSettingsHash: settings.generationHash,
+                    weightFingerprint: fingerprint,
+                    vocabularyFingerprint: this.vocabularyFingerprint(vocabulary),
+                    resultsHash,
+                    note: "Same suite hash + generation settings hash + weight fingerprint should always give the same resultsHash."
+                },
+                summary,
+                byCategory,
+                findings,
+                interpretationNotes: [
+                    "Every score here is a surface check on generated text (empty, punctuation-only, repetitive, never stops, echoes the prompt, ...).",
+                    "A response with no failure flags is not thereby correct, relevant or meaningful. Read the responses.",
+                    "teacherForced numbers use the reference answer as history, the way training and validation loss do; free-running numbers use GEF's own tokens.",
+                    "penaltyDivertedStepRate counts steps where the generation algorithm's repetition penalty or trigram ban overrode the model's top choice.",
+                    "Heuristic thresholds are recorded in settings.repetition; changing them changes the flags, not the generated text."
+                ],
+                timing: {elapsedMs: now() - startedAt, promptsPerSecond: suite.prompts.length / Math.max(1e-9, (now() - startedAt) / 1000)},
+                errors: results.filter(r => r.error).map(r => ({id: r.id, error: r.error})),
+                results
+            };
+        }
+
+        // --------------------------------------------------
+        // Comparing checkpoints
+        // --------------------------------------------------
+        evalHeadlineMetrics() {
+            return [
+                ["flagFreeRate", "higher"], ["emptyResponseRate", "lower"], ["immediateEOSRate", "lower"],
+                ["punctuationOnlyRate", "lower"], ["veryShortRate", "lower"], ["excessiveRepetitionRate", "lower"],
+                ["repetitionGuardStopRate", "lower"], ["hitTokenLimitWithoutEOSRate", "lower"],
+                ["unknownHeavyRate", "lower"], ["echoesPromptRate", "lower"], ["stoppedByEOSRate", "higher"],
+                ["distinctResponseRatio", "higher"], ["firstTokenModeShare", "lower"], ["meanDistinct2", "higher"],
+                ["penaltyDivertedStepRate", "lower"],
+                ["meanTeacherForcedLoss", "lower"], ["meanTeacherForcedTop1Accuracy", "higher"],
+                ["meanTokenF1", "higher"], ["exactMatchRate", "higher"], ["meanFirstTokenReferenceRank", "lower"],
+                ["keywordHitRate", "higher"],
+                ["meanGeneratedTokens", "neutral"], ["meanFirstTokenEntropy", "neutral"], ["meanFirstTokenPEOS", "neutral"]
+            ];
+        }
+
+        evalMetricDeltas(a, b, promptCount) {
+            const isRate = name => /Rate$|Ratio$|Share$/.test(name);
+
+            return this.evalHeadlineMetrics().map(([metric, better]) => {
+                const x = a[metric], y = b[metric];
+
+                if (x === null || x === undefined || y === null || y === undefined) {
+                    return {metric, baseline: x === undefined ? null : x, candidate: y === undefined ? null : y,
+                        delta: null, betterWhen: better, change: "not_comparable"};
+                }
+
+                const delta = y - x;
+                let change = "unchanged";
+                if (Math.abs(delta) > 1e-9) {
+                    change = better === "neutral" ? "changed"
+                        : ((better === "higher") === (delta > 0) ? "better" : "worse");
+                }
+
+                const entry = {metric, baseline: x, candidate: y, delta, betterWhen: better, change};
+                if (isRate(metric) && promptCount) entry.approxPromptsAffected = Math.round(Math.abs(delta) * promptCount);
+                return entry;
+            });
+        }
+
+        compareGenerationReports(reports) {
+            if (!Array.isArray(reports) || reports.length < 2) {
+                throw new Error("Provide at least two generation reports (baseline first).");
+            }
+
+            reports.forEach((report, i) => {
+                if (!report || report.schema !== "gef.generationReport" || !Array.isArray(report.results)) {
+                    throw new Error("Report " + (i + 1) + " is not a GEF generation report.");
+                }
+            });
+
+            const baseline = reports[0];
+            const describe = r => ({
+                label: r.label, generatedAt: r.generatedAt,
+                weightFingerprint: r.model.weightFingerprint, optimizerStep: r.model.optimizerStep,
+                hiddenSize: r.model.hiddenSize, vocabularySize: r.model.vocabularySize
+            });
+
+            const comparisons = reports.slice(1).map(candidate => {
+                const notes = [];
+                let comparable = true;
+
+                if (baseline.suite.hash !== candidate.suite.hash) {
+                    comparable = false;
+                    notes.push("The two reports used different test suites (" + baseline.suite.hash + " vs " +
+                        candidate.suite.hash + "). Only prompts with the same id and the same full prompt are compared.");
+                }
+
+                if (baseline.reproducibility.generationSettingsHash !== candidate.reproducibility.generationSettingsHash) {
+                    comparable = false;
+                    notes.push("The two reports used different generation settings (max tokens, decoding, sampling or prompt template), " +
+                        "so differences may come from the settings rather than the model.");
+                }
+
+                if (baseline.reproducibility.vocabularyFingerprint !== candidate.reproducibility.vocabularyFingerprint) {
+                    notes.push("The vocabularies differ between the two checkpoints (words were added or changed); " +
+                        "responses can differ for that reason alone.");
+                }
+
+                const sameWeights = baseline.model.weightFingerprint === candidate.model.weightFingerprint;
+                if (sameWeights) notes.push("Both reports come from identical weights; any difference would come from settings or randomness.");
+
+                const byId = new Map(candidate.results.map(r => [r.id, r]));
+                const improved = [], regressed = [], mixed = [], changedSameFlags = [];
+                let compared = 0, identical = 0, skipped = 0;
+
+                const compact = r => ({
+                    text: r.generation.text, tokenCount: r.generation.tokenCount, stopReason: r.generation.stopReason,
+                    firstToken: r.firstToken.top5[0] ? r.firstToken.top5[0].token : null,
+                    failureFlags: r.failureFlags
+                });
+
+                for (const a of baseline.results) {
+                    const b = byId.get(a.id);
+                    if (!b || a.error || b.error || a.fullPrompt !== b.fullPrompt) { skipped++; continue; }
+                    compared++;
+
+                    const sameText = a.generation.text.trim().toLowerCase() === b.generation.text.trim().toLowerCase() &&
+                        JSON.stringify(a.generation.tokenIDs) === JSON.stringify(b.generation.tokenIDs);
+                    if (sameText) { identical++; continue; }
+
+                    const fixed = a.failureFlags.filter(flag => !b.failureFlags.includes(flag));
+                    const introduced = b.failureFlags.filter(flag => !a.failureFlags.includes(flag));
+                    const entry = {id: a.id, category: a.category, prompt: a.prompt, baseline: compact(a), candidate: compact(b),
+                        flagsFixed: fixed, flagsIntroduced: introduced};
+
+                    if (a.reference && b.reference) {
+                        entry.tokenF1 = {baseline: a.reference.tokenF1, candidate: b.reference.tokenF1};
+                    }
+
+                    if (fixed.length && introduced.length) mixed.push(entry);
+                    else if (fixed.length) improved.push(entry);
+                    else if (introduced.length) regressed.push(entry);
+                    else changedSameFlags.push(entry);
+                }
+
+                const cap = list => list.slice(0, 200);
+                const deltas = this.evalMetricDeltas(baseline.summary.metrics, candidate.summary.metrics, compared);
+                const catNames = Object.keys(candidate.byCategory).filter(c => baseline.byCategory[c]);
+                const byCategory = {};
+                for (const c of catNames) {
+                    byCategory[c] = this.evalMetricDeltas(baseline.byCategory[c].metrics, candidate.byCategory[c].metrics,
+                        baseline.byCategory[c].metrics.promptCount)
+                        .filter(d => ["flagFreeRate", "emptyResponseRate", "punctuationOnlyRate", "excessiveRepetitionRate",
+                            "stoppedByEOSRate", "distinctResponseRatio", "meanTokenF1"].includes(d.metric));
+                }
+
+                const better = deltas.filter(d => d.change === "better").length;
+                const worse = deltas.filter(d => d.change === "worse").length;
+                const net = improved.length - regressed.length;
+                const margin = Math.max(1, Math.round(0.05 * compared));
+                let assessment;
+
+                if (!compared) assessment = "no_prompts_in_common";
+                else if (identical === compared) assessment = "responses_identical";
+                else if (Math.abs(net) <= margin) assessment = "no_clear_change_in_failure_flags";
+                else assessment = net > 0 ? "fewer_failure_flags" : "more_failure_flags";
+
+                return {
+                    baseline: describe(baseline),
+                    candidate: describe(candidate),
+                    comparable,
+                    compatibilityNotes: notes,
+                    sameWeights,
+                    promptsCompared: compared,
+                    promptsSkipped: skipped,
+                    verdict: {
+                        assessment,
+                        metricsBetter: better,
+                        metricsWorse: worse,
+                        promptsIdentical: identical,
+                        promptsImproved: improved.length,
+                        promptsRegressed: regressed.length,
+                        promptsMixed: mixed.length,
+                        promptsChangedWithSameFlags: changedSameFlags.length,
+                        statement: "Across " + compared + " shared prompts, " + identical + " responses were identical, " +
+                            improved.length + " lost a failure flag without gaining one, " + regressed.length +
+                            " gained a failure flag without losing one, and " + mixed.length + " did both. " +
+                            better + " headline metrics moved the better way and " + worse + " the worse way. " +
+                            "This compares surface behavior on a fixed suite; it does not show that either model understands the prompts."
+                    },
+                    metricDeltas: deltas,
+                    byCategory,
+                    promptChanges: {
+                        improved: cap(improved), regressed: cap(regressed), mixed: cap(mixed),
+                        changedWithSameFlags: cap(changedSameFlags)
+                    }
+                };
+            });
+
+            const pick = ["flagFreeRate", "emptyResponseRate", "punctuationOnlyRate", "excessiveRepetitionRate",
+                "stoppedByEOSRate", "distinctResponseRatio", "firstTokenModeShare", "meanTeacherForcedLoss", "meanTokenF1"];
+
+            return {
+                schema: "gef.generationComparison",
+                schemaVersion: 1,
+                evaluationEngine: GENERATION_EVAL_VERSION,
+                generatedAt: new Date().toISOString(),
+                baselineLabel: baseline.label,
+                timeline: reports.map(r => {
+                    const entry = {label: r.label, weightFingerprint: r.model.weightFingerprint,
+                        optimizerStep: r.model.optimizerStep};
+                    for (const name of pick) entry[name] = r.summary.metrics[name];
+                    return entry;
+                }),
+                comparisons
+            };
+        }
+
+        // Headline numbers, findings and the flagged prompts, without the
+        // per-prompt detail. Small enough to read in a Scratch watcher.
+        summarizeGenerationReport(report) {
+            if (!report || report.schema !== "gef.generationReport") {
+                throw new Error("That is not a GEF generation report.");
+            }
+
+            const byCategory = {};
+            for (const [category, value] of Object.entries(report.byCategory)) {
+                byCategory[category] = value.metrics;
+            }
+
+            return {
+                label: report.label, generatedAt: report.generatedAt, model: report.model,
+                suite: report.suite, reproducibility: report.reproducibility,
+                decoding: report.settings.decoding, maxTokens: report.settings.maxTokens,
+                promptTemplate: report.settings.promptTemplate,
+                metrics: report.summary.metrics,
+                firstTokenModes: report.summary.firstTokenModes,
+                findings: report.findings,
+                byCategory,
+                flaggedPrompts: report.results.filter(r => !r.error && !r.flagFree).map(r => ({
+                    id: r.id, category: r.category, prompt: r.prompt, flags: r.failureFlags,
+                    response: r.generation.text.length > 140 ? r.generation.text.slice(0, 140) + "..." : r.generation.text
+                })),
+                errors: report.errors
+            };
+        }
+
+        generationReportResult(report, id) {
+            if (!report || report.schema !== "gef.generationReport") {
+                throw new Error("That is not a GEF generation report.");
+            }
+
+            const found = report.results.find(r => r.id === String(id));
+            if (!found) throw new Error('No prompt with id "' + id + '" in this report.');
+            return found;
+        }
+
         // Extracts the model's current embeddings into the 0.6B table format.
         extractModelEmbeddings(model) {
             this.validateSequenceModel(model);
@@ -10373,6 +12030,44 @@
             }
         }
 
+        // Updates validation-driven early-stopping settings at runtime.
+        // ENABLED is 1 (on) or 0 (off); the remaining values are validated.
+        setEarlyStopping(args) {
+            const enabled = Number(args.ENABLED);
+            const patience = Number(args.PATIENCE);
+            const minDelta = Number(args.DELTA);
+            const minEpochs = Number(args.MINEPOCHS);
+
+            if (enabled !== 0 && enabled !== 1) {
+                console.error("GEF: early stopping must be 1 (on) or 0 (off).");
+                return;
+            }
+            if (!Number.isInteger(patience) || patience < 1 || patience > 1000) {
+                console.error("GEF: early-stopping patience must be a whole number from 1 to 1000.");
+                return;
+            }
+            if (!Number.isFinite(minDelta) || minDelta < 0) {
+                console.error("GEF: minimum validation improvement must be a finite number greater than or equal to 0.");
+                return;
+            }
+            if (!Number.isInteger(minEpochs) || minEpochs < 1 || minEpochs > 10000) {
+                console.error("GEF: minimum epochs must be a whole number from 1 to 10000.");
+                return;
+            }
+
+            this.trainingDefaults.earlyStopping = enabled === 1;
+            this.trainingDefaults.earlyStoppingPatience = patience;
+            this.trainingDefaults.earlyStoppingMinDelta = minDelta;
+            this.trainingDefaults.earlyStoppingMinEpochs = minEpochs;
+
+            console.log("GEF early-stopping settings:", {
+                enabled: this.trainingDefaults.earlyStopping,
+                patience,
+                minDelta,
+                minEpochs
+            });
+        }
+
         // Reporter for checking the current runtime batch-size setting.
         trainingBatchSize() {
             return this.trainingDefaults && Number.isInteger(this.trainingDefaults.batchSize)
@@ -10497,6 +12192,66 @@
             } catch (error) {
                 return "[GEF error] " + (error.message || "An unknown error occurred.");
             }
+        }
+
+        // ==================================================
+        // SCRATCH BLOCK HANDLERS: ENGINE 11 GENERATION EVALUATION
+        // ==================================================
+
+        generationDefaultSuiteBlock() {
+            return this.report(() => this.defaultGenerationSuite());
+        }
+
+        generationSuiteFromDatasetBlock(args) {
+            return this.report(() => this.buildGenerationSuiteFromDataset(
+                this.parseJSON(args.DATASET, "Dataset"),
+                Number(args.COUNT),
+                Number(args.SEED),
+                String(args.CATEGORY),
+                String(args.SPEAKER)
+            ));
+        }
+
+        runGenerationTestsBlock(args) {
+            return this.reportAsync(async () => {
+                const rawSuite = String(args.SUITE === undefined ? "" : args.SUITE).trim();
+                const rawSettings = String(args.SETTINGS === undefined ? "" : args.SETTINGS).trim();
+
+                return await this.runGenerationTestSuite(
+                    this.parseJSON(args.MODEL, "Sequence model"),
+                    this.parseJSON(args.VOCAB, "Vocabulary"),
+                    (rawSuite === "" || rawSuite.toLowerCase() === "default")
+                        ? undefined : this.parseJSON(rawSuite, "Generation suite"),
+                    rawSettings === "" ? {} : this.parseJSON(rawSettings, "Generation settings"),
+                    String(args.LABEL)
+                );
+            });
+        }
+
+        compareGenerationPairBlock(args) {
+            return this.report(() => this.compareGenerationReports([
+                this.parseJSON(args.BASELINE, "Baseline generation report"),
+                this.parseJSON(args.CANDIDATE, "Candidate generation report")
+            ]));
+        }
+
+        compareGenerationListBlock(args) {
+            return this.report(() => this.compareGenerationReports(
+                this.parseJSON(args.REPORTS, "Generation report list")
+            ));
+        }
+
+        generationReportSummaryBlock(args) {
+            return this.report(() => this.summarizeGenerationReport(
+                this.parseJSON(args.REPORT, "Generation report")
+            ));
+        }
+
+        generationReportResultBlock(args) {
+            return this.report(() => this.generationReportResult(
+                this.parseJSON(args.REPORT, "Generation report"),
+                args.ID
+            ));
         }
 
         getModelEmbeddings(args) {
