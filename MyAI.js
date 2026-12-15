@@ -9214,7 +9214,9 @@
                             if (metrics.validation.loss < earlyStoppingReferenceLoss - earlyStoppingMinDelta) {
                                 earlyStoppingReferenceLoss = metrics.validation.loss;
                                 staleValidationChecks = 0;
-                            } else {
+                            } else if (epoch + 1 >= earlyStoppingMinEpochs) {
+                                // The patience window begins only after the
+                                // minimum training period has completed.
                                 staleValidationChecks++;
                             }
                         }
