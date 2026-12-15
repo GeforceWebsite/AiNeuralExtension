@@ -1,0 +1,1038 @@
+GEF ENGINE 10.2 - FEATURE INVENTORY AND ENGINEERING ASSESSMENT
+===============================================================
+
+Document purpose
+----------------
+This file records the implemented features in the GEF Engine 10.2 source and assesses how complete, optimized, capable, and useful each feature is. It is an inventory of the code, not a list of planned features.
+
+SOURCE BASELINE
+---------------
+Repository: GeforceWebsite/AiNeuralExtension
+Baseline branch: engine-10-2-early-stopping
+Primary source file: MyAI.js
+Engine version constant in this branch: 10.2
+Review date: 2026-12-14
+
+IMPORTANT: This inventory describes the 10.2 branch. It does not describe the
+main branch (which was Engine 10.1 at the time of review). The feature
+assessments are qualitative code-review judgments. They are NOT benchmark
+results, guarantees of correctness on every browser/GPU, or measurements of
+GEF's intelligence.
+
+ASSESSMENT SCALE
+----------------
+Each feature group has three ratings from 1 to 5:
+
+Implementation
+  5 = thoroughly implemented and integrated
+  4 = solid implementation with defined limitations
+  3 = functional, but basic, partial, or conditional
+  2 = limited implementation
+  1 = absent or mostly placeholder
+
+Optimization
+  5 = uses several deliberate performance techniques and has verification
+  4 = well optimized in its intended path
+  3 = reasonable, with meaningful room for optimization
+  2 = basic or inefficient for larger workloads
+  1 = no meaningful optimization
+
+Usefulness
+  5 = essential or highly valuable to GEF's current purpose
+  4 = strongly useful
+  3 = useful in certain workflows
+  2 = secondary or mostly educational/developmental
+  1 = little practical value to the current chatbot
+
+A high optimization rating does not mean the feature is always fast. Results
+depend on the browser, hardware, vocabulary size, hidden size, dataset,
+sequence lengths, and runtime settings. A high usefulness rating does not
+mean that the feature makes GEF understand language or reason correctly.
+
+EXECUTIVE SUMMARY
+-----------------
+Engine 10.2 is a substantial custom language-model training and inference
+engine built for TurboWarp/Scratch. Its central model is a GRU recurrent neural
+network with a learned token-embedding table and a vocabulary-sized output
+layer. It includes real backpropagation through time, gradient descent, Adam
+(default) and SGD (optional), assistant-response target masking, validation
+metrics, best-checkpoint restoration, and validation-driven early stopping.
+
+The engine also includes a significant performance subsystem: optional
+WebGPU execution, GPU chunking, padding-aware chunk planning, fused kernels,
+asynchronous/pipelined execution, packed/precomputed batches, dataset caching,
+WebAssembly SIMD kernels for selected output-layer operations, and browser
+cooperative yielding.
+
+Its strongest areas are training infrastructure, validation/checkpoint
+handling, low-level performance engineering, and diagnostics. Its largest
+current capability gap is that next-token evaluation is not the same as
+evaluating complete generated answers. Engine 10.2 does NOT yet contain a
+complete automated Generation Quality Evaluation System that tests a prompt
+suite, scores generated answers for quality, and compares response behavior
+across checkpoints. That remains separate development work.
+
+1. CORE LANGUAGE-MODEL ARCHITECTURE
+-----------------------------------
+What it has
+  - A custom GRU (Gated Recurrent Unit) sequence model.
+  - A learned embedding vector for each vocabulary token.
+  - GRU update, reset, and candidate computations with trainable input,
+    recurrent, and bias parameters.
+  - A vocabulary output layer that converts the current hidden state into
+    next-token scores.
+  - Recurrent processing of prompt tokens followed by autoregressive
+    token-by-token generation.
+  - Seeded initialization paths for model and embedding creation.
+  - Model information reporting, including architecture and parameter details.
+  - Model naming, extraction of embeddings, and model-growth utilities.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  This is a real trainable recurrent language-model architecture, not a
+  scripted response lookup. The GRU carries information in a hidden state
+  across tokens and learns its parameters through backpropagation. The
+  architecture is compact compared with large transformer models, which makes
+  it more practical for a browser-based TurboWarp extension.
+
+Limitations
+  - It is a GRU language model, not a transformer.
+  - There is no attention mechanism or external retrieval/knowledge system.
+  - The model's actual knowledge and response quality depend heavily on its
+    dataset, vocabulary, architecture dimensions, and training.
+  - Architectural capacity is finite; adding vocabulary entries or hidden
+    units does not automatically add useful knowledge.
+
+2. TOKENIZER AND VOCABULARY MANAGEMENT
+--------------------------------------
+What it has
+  - Unicode-aware text tokenization.
+  - NFKC Unicode normalization and lowercasing before token splitting.
+  - Words/numbers and punctuation are represented as separate tokens.
+  - Common apostrophe-containing word forms are kept together by the tokenizer.
+  - Four reserved special tokens with fixed IDs:
+       ID 0 = <PAD>
+       ID 1 = <UNK>
+       ID 2 = <BOS>
+       ID 3 = <EOS>
+  - Vocabulary creation from text.
+  - Vocabulary extension by appending previously unseen tokens.
+  - Text-to-token-ID encoding and token-ID-to-text decoding.
+  - Validation for missing or incorrectly ordered special tokens, duplicate
+    tokens, empty token strings, and invalid vocabulary objects.
+  - Cached token-to-ID lookup maps.
+  - Checks that the supplied vocabulary exactly matches the model's vocabulary
+    size and token order before model operations.
+  - Model update logic for a larger vocabulary.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  Token IDs are validated carefully, and the special-token positions are
+  protected. Appending tokens preserves the IDs of existing vocabulary
+  entries, which is critical for keeping existing trained weights aligned
+  with the same words. Cached lookup maps reduce repeated vocabulary searches.
+
+Limitations
+  - This is a word/punctuation tokenizer, not a subword tokenizer such as BPE
+    or WordPiece.
+  - It does not automatically split an unseen word into smaller known pieces.
+    An unseen token becomes <UNK> until the vocabulary is extended and the
+    model is updated.
+  - Lowercasing means the model does not preserve capitalization as a distinct
+    token feature.
+  - A larger vocabulary increases the size and cost of the output layer.
+
+3. EMBEDDING TABLE
+------------------
+What it has
+  - Embedding-table creation using a supplied vocabulary and dimension count.
+  - Seeded random initialization.
+  - Embedding-table extension when vocabulary entries are appended.
+  - Lookup of embeddings by token ID.
+  - Averaging of multiple token embeddings.
+  - Updating embedding values from supplied gradients and a learning rate.
+  - Extraction of the learned embedding values from a sequence model.
+  - Integration of embeddings into the GRU model's trainable parameters.
+  - Sparse/lazy embedding updates in the Adam training path: only token rows
+    touched by the relevant training data need to be updated.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  Embeddings let the GRU operate on learned numerical representations rather
+  than treating token IDs as meaningful numeric magnitudes. Sparse updates
+  avoid unnecessarily processing every embedding row on every Adam update.
+
+Limitations
+  - An embedding is not automatically a dictionary definition or a human-
+    interpretable concept.
+  - Similarity or meaning is learned from training context; it is not supplied
+    automatically by the embedding table.
+  - Extending vocabulary creates parameters for new tokens, but those tokens
+    still need useful training exposure.
+
+4. DATASET INPUT, PREPARATION, AND RESPONSE MASKING
+---------------------------------------------------
+What it has
+  - Dataset examples can be supplied as text, token-ID arrays, objects with
+    tokens, or prompt/response pairs.
+  - Explicit responseStart support for examples that need a manually specified
+    response boundary.
+  - Recognition of user and assistant speaker markers. The assistant marker is
+    based on the model's configured name.
+  - Multi-turn examples can switch between user context and assistant targets.
+  - Assistant response tokens and the assistant's final EOS token are scored
+    as prediction targets.
+  - User prompt tokens are context, not direct next-token training targets.
+  - Prompt tokens still pass through the GRU, and recurrent backpropagation can
+    carry error information through that context.
+  - Validation of token IDs, sequence length, vocabulary order, response
+    boundaries, and invalid PAD/BOS target placement.
+  - Per-example sequence processing rather than padding every sequence to the
+    length of the longest example.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  Assistant-only target masking is an important design choice for a chatbot:
+  the model reads the user's message as context but is trained to predict the
+  assistant's answer. It also supports prompt/response records and multi-turn
+  text, rather than requiring only one rigid dataset representation.
+
+Limits and data-quality warning
+  - The engine validates structure; it does not verify whether a response is
+    true, helpful, safe, or relevant.
+  - The engine does not automatically remove fuzzy duplicates, repair bad
+    answers, fact-check claims, or judge whether an example is well written.
+  - Dataset examples have a hard 512-token preparation limit.
+  - Automatic speaker detection depends on the expected speaker-marker format.
+    Explicit responseStart is available when automatic detection is unsuitable.
+  - Clean, representative training data is still the user's responsibility.
+
+5. TRAINING: BACKPROPAGATION, GRADIENT DESCENT, AND BPTT
+-------------------------------------------------------
+What it has
+  - Forward propagation through the GRU.
+  - Analytic backpropagation through time (BPTT).
+  - Truncated BPTT using the supplied BPTT length.
+  - Cross-entropy next-token loss for the sequence language model.
+  - Output-layer gradients and recurrent GRU weight gradients.
+  - Embedding gradients.
+  - Gradient accumulation across examples in a mini-batch.
+  - One optimizer update after the mini-batch has accumulated its targets.
+  - Mean-loss scaling based on the number of assistant targets.
+  - Gradient buffers that are cleared as their gradients are consumed.
+  - A CPU implementation that remains the fallback training path.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  This is a complete gradient-based training path for the GRU. It computes
+  gradients for the recurrent gates, output weights, biases, and embeddings,
+  then updates those parameters. It is the mechanism through which GEF learns.
+
+Limitations
+  - Truncated BPTT limits how far direct gradient information flows backward
+    through a training sequence. A longer BPTT window can capture longer
+    dependencies but costs more computation and memory.
+  - Training optimizes next-token prediction loss. It does not directly
+    optimize a human judgement of answer correctness or reasoning quality.
+  - A functioning training algorithm cannot compensate for weak or incorrect
+    data.
+
+6. OPTIMIZERS: ADAM AND STOCHASTIC GRADIENT DESCENT
+--------------------------------------------------
+What it has
+  - Adam is the default optimizer for sequence-model training.
+  - Adam tracks first- and second-moment estimates for model parameters.
+  - Adam includes bias correction and configurable learning-rate input.
+  - Adam state can be serialized into the model and restored for continued
+    training, provided its parameter shapes match.
+  - Vocabulary and hidden-size growth routines include logic for growing
+    compatible saved Adam state.
+  - Optional plain SGD is supported by selecting optimizer: "sgd".
+  - SGD updates parameters directly from the gradients and learning rate.
+  - SGD does not need Adam moment arrays and does not resume Adam state.
+  - The legacy feedforward-network training path also includes direct SGD-style
+    parameter updates.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     4/5
+
+Why
+  Having both optimizers makes controlled experiments possible. Adam is a
+  practical default because its per-parameter adaptive update can be easier to
+  train with than plain SGD. Preserving Adam state allows separate training
+  sessions to continue rather than restarting optimizer momentum.
+
+Important constraints
+  - The WebGPU training path requires Adam. Selecting SGD uses the CPU
+    optimizer path.
+  - SGD does not restore Adam state from model.optimizer.
+  - The Adam implementation computes a global L2 gradient norm for clipping.
+    The SGD update path uses element-wise clipping in its update helper; it
+    should not be described as using the same global-norm clipping method.
+  - Optimizer choice alone does not determine which model will perform better.
+    The learning rate, schedule, batch grouping, data, and validation result
+    all matter.
+
+7. GRADIENT CLIPPING AND NUMERICAL SAFEGUARDS
+--------------------------------------------
+What it has
+  - Adam calculates a global gradient L2 norm across the participating
+    parameters and applies global clipping against maxGradNorm.
+  - GPU training includes gradient-norm calculation and checks for a
+    non-finite GPU gradient norm.
+  - Training checks that update/evaluation losses remain finite.
+  - Generation checks output scores for NaN/Infinity before selecting tokens.
+  - Model, vocabulary, token IDs, training arguments, and several optimizer
+    state fields are validated.
+  - GPU failures are classified and can cause the GPU path to be abandoned in
+    favour of CPU execution.
+
+Assessment
+  Implementation: 3/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  These protections catch several important numerical and input failures and
+  reduce the chance that one invalid value silently corrupts a run.
+
+Important limitation
+  - The engine has useful targeted finite-value checks, but it does not
+    provide a comprehensive gradient-anomaly dashboard that tracks every
+    parameter group's gradient norms over time, identifies outlier tensors,
+    and diagnoses the likely source of each anomaly.
+  - Do not treat gradient clipping as proof that all gradients are healthy.
+
+8. LEARNING-RATE SCHEDULE AND TRAINING CONTROL
+----------------------------------------------
+What it has
+  - Cosine, linear, and constant learning-rate schedule choices.
+  - Warmup at the start of training.
+  - A configurable minimum learning-rate fraction for decay schedules.
+  - Default schedule: cosine.
+  - Default warmup fraction: 0.05 of planned optimizer updates.
+  - Default minimum learning-rate fraction: 0.1 of the base learning rate.
+  - Actual per-epoch learning-rate history in the training result.
+  - Configurable number of epochs and learning rate.
+  - Configurable BPTT length.
+  - Configurable mini-batch size; source default is 64, with runtime setter
+    accepting values from 1 through 1024.
+  - Random batch ordering by default, with optional length-based layouts.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  Warmup and decay provide more control than using one fixed learning rate for
+  the entire run. Returning the learning-rate history makes the run easier to
+  inspect. Batch size and BPTT length allow training behaviour to be adjusted
+  to the task and available hardware.
+
+Limits
+  - The batch-size setting affects optimization behaviour as well as runtime.
+  - Length-based batching changes which examples share an optimizer update;
+    validation loss should be checked before adopting a non-random layout.
+  - A schedule is a training-control mechanism, not an intelligence feature.
+
+9. VALIDATION, METRICS, CHECKPOINTING, AND EARLY STOPPING
+--------------------------------------------------------
+What it has
+  - A separate validation dataset can be passed to the validated training
+    block.
+  - Validation examples are evaluated, not used for optimizer updates.
+  - Metrics can be collected at epoch 0 and after scheduled epochs.
+  - With early stopping active, validation is evaluated every epoch by default.
+  - Assistant-token cross-entropy loss.
+  - Perplexity.
+  - Top-1 token accuracy.
+  - Top-5 token accuracy.
+  - First assistant response-token accuracy.
+  - Unknown-target rate.
+  - Chance-loss and chance-top-1 reference values.
+  - Training-versus-validation generalization report.
+  - Best validation-loss tracking.
+  - Best-model checkpointing.
+  - Checkpoints store model parameters and matching Adam state.
+  - Early stopping is enabled by default for validated training.
+  - Default early-stopping patience: 5 validation checks.
+  - Default minimum meaningful loss improvement: 0.001.
+  - Default minimum epoch count: 10.
+  - If there is no validation set, early stopping is inactive and the requested
+    epoch count runs normally.
+  - Early stopping can be configured or disabled at runtime.
+  - The returned result contains early-stopping settings, status, stop reason,
+    metrics history, best validation loss, best epoch, and checkpoint status.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+How the default early stopping works
+  - It watches validation loss, not training loss.
+  - A meaningful improvement must lower validation loss by at least the
+    configured minDelta from the last significant improvement.
+  - A smaller improvement does not reset the patience counter.
+  - After the minimum epoch count, five consecutive validation checks without
+    a meaningful improvement trigger a stop.
+  - The best checkpoint is restored before the trained model is returned.
+  - The best raw validation-loss checkpoint can be better than the latest
+    significant-improvement milestone; checkpoint selection and patience
+    tracking serve related but distinct purposes.
+
+Important limitations
+  - These metrics measure next-token prediction under teacher forcing. They
+    do not prove that a freely generated answer is coherent, factually correct,
+    useful, or capable of reasoning.
+  - Validation results are only trustworthy when the validation set is
+    representative and does not leak duplicate or near-duplicate examples
+    from training.
+  - Early stopping is not active in the normal non-validated training block
+    unless a validation set is actually supplied through the training API.
+  - A low validation loss is not a direct measure of comprehension.
+
+10. DATASET SPLITTING AND GENERALIZATION UTILITIES
+--------------------------------------------------
+What it has
+  - A seeded dataset splitter that shuffles examples and creates training and
+    validation partitions using a requested validation fraction.
+  - Reports the number of examples in each partition.
+  - Checks exact JSON-serialized examples that occur in both partitions and
+    reports how many such validation items also occur in training.
+  - Model evaluation can be run independently without changing the model.
+  - A generalization report compares train and validation loss, their ratio,
+    the gap, and validation improvement over chance.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Limitations
+  - The overlap check detects exact serialized duplicates, not paraphrases,
+    semantic duplicates, or examples with the same answer and slightly
+    different wording.
+  - The splitter is a seeded random split, not a stratified or concept-aware
+    splitter.
+  - The user should create and preserve a clean, representative holdout set.
+
+11. GENERATION AND DECODING
+---------------------------
+What it has
+  - Greedy decoding is the default response-generation mode.
+  - Greedy generation selects the largest allowed logit directly; it does not
+    need to compute softmax merely to find the largest probability.
+  - Sampling mode supports temperature, top-k, and top-p (nucleus) sampling.
+  - Sampling can use a supplied seed for repeatable token draws.
+  - PAD and BOS are excluded from generated output choices.
+  - EOS stops generation.
+  - The generation limit is configurable from 1 to 512 output tokens.
+  - Greedy mode applies repetition penalties and a previously-seen trigram ban.
+  - A repeated-identical-token guard can stop a degenerate loop.
+  - The engine logs the genuine raw top-five first-token predictions and their
+    probabilities before greedy penalties or bans are applied.
+  - Debug mode can expose prompt tokenization, hidden-state/gate details, and
+    per-step prediction diagnostics.
+  - The result includes response text, generated token IDs, generated-token
+    count, whether EOS stopped generation, and whether the repetition guard
+    stopped it.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  The inference path is complete enough to run the GRU autoregressively and
+  offers both deterministic greedy output and stochastic sampling controls.
+  Raw first-token diagnostics are especially useful when investigating why a
+  generation starts with an unexpected token.
+
+Important behavioural differences
+  - Greedy mode applies repetition penalty and trigram blocking.
+  - Sampling mode applies temperature/top-k/top-p selection and does not use
+    those greedy repetition penalties or trigram bans.
+  - Sampling can produce different outputs for the same prompt unless a seed
+    is supplied.
+  - The repetition guard is a safeguard against a pathological repeated-token
+    loop, not a quality evaluator.
+
+Major current limitation
+  - Engine 10.2 does not include the complete automated Generation Quality
+    Evaluation System currently being developed for Engine 11.
+  - There is no built-in multi-prompt generation test suite that grades answer
+    relevance, factual correctness, coherence, reasoning, or consistency.
+  - The raw first-step top-five log is a diagnostic, not a response-quality
+    score.
+  - Generation may be technically correct while the learned model still gives
+    poor answers. That is a model/data/training-quality issue, not proof that
+    the inference code is broken.
+
+12. WEBGPU ACCELERATION
+-----------------------
+What it has
+  - Optional WebGPU compute implementation.
+  - GPU-assisted evaluation.
+  - GPU-assisted output-layer training and Adam updates.
+  - Optional GPU GRU forward pass.
+  - Optional GPU GRU backward pass and dense GRU weight-gradient calculation.
+  - GPU Adam updates for supported dense parameters.
+  - Sparse/lazy embedding updates remain on the CPU side.
+  - GPU memory planning based on device buffer limits and a configurable
+    memory budget.
+  - GPU status and detailed capability reporting.
+  - An output-layer GPU self-test.
+  - CPU fallback when WebGPU is missing, unsupported, fails a guard, or is
+    abandoned after an error.
+  - Default GPU vocabulary threshold: 1000 tokens.
+  - GPU training requires mini-batch size at least 2, Adam, and exact softmax.
+  - GPU paths use Float32 arithmetic in important kernels; CPU paths use
+    Float64 arrays, so tiny numerical differences are expected.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   5/5
+  Usefulness:     4/5
+
+Why
+  The GPU path has a broad implementation, diagnostics, and CPU fallback. It
+  can accelerate workloads with a sufficiently large vocabulary and suitable
+  WebGPU hardware.
+
+Limitations
+  - GPU acceleration is conditional, not guaranteed. A machine can report
+    WebGPU support yet still fall back during a self-check or training guard.
+  - Small vocabularies or small workloads may be faster on the CPU.
+  - SGD and sampled-softmax training are not supported by the current GPU
+    training fast path.
+  - GPU and CPU results need not be bit-identical because of Float32 versus
+    Float64 arithmetic and execution order.
+  - The source describes GPU blocks as experimental; actual reliability and
+    speed must be tested on the user's hardware.
+
+13. GPU CHUNKING AND PADDING-AWARE BATCH PLANNING
+------------------------------------------------
+What it has
+  - Oversized GPU batches can be split into smaller chunks based on device
+    buffer limits and a memory budget.
+  - Gradients accumulate across chunks.
+  - One optimizer update is applied for the complete logical batch.
+  - Chunk sizes can be automatic or constrained by row/sequence limits.
+  - Sequences can be sorted by length to reduce padding.
+  - Engine 10.1/10.2 padding-aware sub-batching groups similar-length sequences
+    to reduce wasted padded rows.
+  - Automatic padding policy can measure alternative plans and retain the
+    faster policy.
+  - Padding policy can also be disabled or manually adjusted.
+  - Maximum chunks per batch is configurable; the source default is 8.
+  - Default GPU memory budget is 256 MB.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   5/5
+  Usefulness:     5/5
+
+Why
+  Chunking addresses a real browser-GPU constraint: the full batch may not fit
+  in available storage buffers. Accumulating gradients across chunks preserves
+  the logical batch update rather than applying a separate update to every
+  chunk. Padding-aware planning can reduce work that would otherwise be spent
+  on unused sequence positions.
+
+14. FUSED KERNELS, ASYNCHRONOUS EXECUTION, AND PRECOMPUTATION
+-------------------------------------------------------------
+What it has
+  - Fused output-layer kernels reduce separate gather/scatter/bias-gradient
+    work and reduce dispatch overhead.
+  - Asynchronous GPU execution submits later chunk work before earlier
+    readbacks complete.
+  - CPU/GPU pipelining overlaps CPU batch preparation and embedding-gradient
+    accumulation with GPU computation where supported.
+  - Precomputed sequence batches use packed upload arrays and cached chunk
+    plans.
+  - The next batch can be prepared while the current batch is executing.
+  - Fast paths are optional and guarded; the engine can fall back to safer
+    kernels when a parity check or runtime guard fails.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   5/5
+  Usefulness:     4/5
+
+Why
+  These features aim to reduce GPU dispatches, CPU/GPU synchronization, data
+  packing, repeated work, and idle time. They are meaningful systems-level
+  optimizations rather than changes to the GRU's learning objective.
+
+Limitations
+  - Benefits depend on workload size, GPU, browser implementation, memory
+    bandwidth, and synchronization costs.
+  - Faster execution does not inherently improve model quality.
+  - The safe fallback path is important; the fast path should not be assumed
+    active just because the option is enabled.
+
+15. WEBASSEMBLY SIMD KERNELS
+----------------------------
+What it has
+  - WebAssembly SIMD kernels for selected output-layer scoring and gradient
+    operations.
+  - JavaScript equivalents remain available.
+  - Automatic JavaScript fallback if WebAssembly/SIMD is unavailable.
+  - The source is structured so the selected SIMD operations preserve the
+    intended arithmetic order and can match the JavaScript path.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     3/5
+
+Why
+  SIMD can process multiple numeric values per instruction and helps accelerate
+  selected dense output-layer operations. The benefit is narrower than the
+  full GPU path because it does not replace the entire GRU training pipeline.
+
+16. CPU MEMORY LAYOUT AND HOT-LOOP OPTIMIZATIONS
+------------------------------------------------
+What it has
+  - Flat typed numeric arrays for the main GRU model and work buffers instead
+    of repeatedly traversing nested JavaScript arrays.
+  - Preallocated scratch arrays and gradient buffers.
+  - Reused recurrent/hidden-state workspaces.
+  - Output-layer work blocked across multiple time positions and vocabulary
+    rows to reduce repeated weight reads.
+  - GRU recurrent and input weight gradients accumulated in blocks of time
+    steps.
+  - Adam update loops use direct numeric loops rather than a per-element
+    helper call.
+  - Sparse/lazy embedding and sampled-output-row tracking avoids work on
+    untouched rows where applicable.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   5/5
+  Usefulness:     5/5
+
+Why
+  These changes target memory traffic, allocation pressure, cache locality,
+  repeated loops, and per-element call overhead. They are central to making a
+  vocabulary-sized language model viable in a browser runtime.
+
+17. BROWSER RESPONSIVENESS AND COOPERATIVE YIELDING
+---------------------------------------------------
+What it has
+  - Long training and evaluation jobs periodically yield to the browser.
+  - The source uses elapsed-time-based yielding (approximately 20 ms of work)
+    through MessageChannel rather than yielding only after a fixed number of
+    examples.
+  - Generator-based training and evaluation loops can pause and resume.
+  - Phase timing distinguishes wall time, browser-yield waiting, and compute
+    time.
+
+Assessment
+  Implementation: 5/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  A long training job should not monopolize the browser's main execution
+  context. Time-based yielding helps keep the project more responsive while
+  allowing large sequence jobs to make progress.
+
+18. DATA AND MODEL CACHING
+--------------------------
+What it has
+  - Parsed JSON/model/vocabulary data can be cached.
+  - Flattened model representations are cached for repeated operations.
+  - Token-to-ID maps are cached for vocabulary objects.
+  - Prepared sequence datasets are cached using dataset and vocabulary
+    fingerprints plus model speaker identity.
+  - Dataset cache uses a least-recently-used style refresh/eviction policy.
+  - The current prepared-dataset cache is limited by entry count and total
+    cached tokens; the source evicts when it exceeds six entries or the
+    configured aggregate token threshold.
+  - Cache status and preparation timing are reported.
+  - A clear-caches command clears parsed and prepared-data caches.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   5/5
+  Usefulness:     4/5
+
+Why
+  Re-tokenizing and rebuilding the same data structures repeatedly is wasteful.
+  Cache fingerprints make it possible to reuse prepared sequences when the
+  same data and vocabulary are supplied again.
+
+Limitations
+  - Cache correctness depends on the fingerprint and cache-key inputs covering
+    the relevant data. The source includes dataset/vocabulary fingerprints
+    and speaker identity checks.
+  - Cache reuse helps repeated calls; it does not make the first preparation
+    pass free.
+  - Clearing caches can be useful when diagnosing stale or changed inputs.
+
+19. PERFORMANCE PROFILING AND BENCHMARKING
+------------------------------------------
+What it has
+  - Optional per-phase training profiling.
+  - Timing for setup, initial evaluation, training, periodic evaluation,
+    final evaluation, and model construction.
+  - When profiling is enabled, timing is broken into forward, output,
+    backward, weight-gradient, fused-GPU, and optimizer phases.
+  - Training result includes token throughput and timing information.
+  - A performance benchmark creates a deterministic synthetic task.
+  - It compares a legacy Engine 9-style path against the Engine 10 optimized
+    path, with repeated runs.
+  - It measures throughput, relative loss difference, dataset preparation,
+    batch preparation, GPU wait time, and fast-path use.
+  - Benchmark results can be compared with a supplied baseline or a stored
+    earlier run of the same benchmark size.
+  - Benchmark history is stored in localStorage when available.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     4/5
+
+Why
+  The benchmark can detect performance regressions and check that the optimized
+  path remains close in loss to the legacy path on the synthetic benchmark.
+
+Important limitation
+  - This is a performance/regression benchmark, not an intelligence benchmark.
+  - It uses a synthetic dataset and cannot predict exact speed on every real
+    user dataset or model.
+  - Throughput numbers must be measured on the target browser and device.
+  - Similar training loss between two kernel paths shows numerical agreement
+    on that benchmark; it does not prove that the trained model answers well.
+
+20. BATCH-SIZE ADVICE AND GPU MEMORY PLANNING
+--------------------------------------------
+What it has
+  - GPU memory planning using model dimensions, sequence lengths, device
+    buffer limits, memory budget, and staging-buffer requirements.
+  - Estimates rows per chunk, chunks per batch, and memory requirements.
+  - Analytic batch-size recommendations.
+  - Optional timing of candidate batch sizes on the actual GPU.
+  - Timed advice can run gradient work and discard the gradients without
+    changing the model's weights.
+  - Automatic batch-size choice can be enabled for GPU runs, but is off by
+    default in the source.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     4/5
+
+Why
+  The tool helps avoid GPU buffer/memory problems and can find a batch size
+  that keeps the GPU occupied. It is more useful than guessing from batch size
+  alone.
+
+Limitations
+  - Recommendations are hardware- and workload-specific.
+  - A throughput-optimal batch size is not automatically the best batch size
+    for learning quality.
+  - Batch-size advice should not override validation evidence.
+
+21. GRADIENT CHECKING AND GPU SELF-TESTS
+---------------------------------------
+What it has
+  - A numerical gradient checker that compares analytic gradients with
+    finite-difference estimates.
+  - Seeded selection of sampled parameter positions across parameter groups.
+  - Reports worst relative error and whether gradients agree within the
+    configured tolerance.
+  - GPU output-layer self-test.
+  - GPU forward/backward guards compare GPU computations with reference CPU
+    computations before trusting the fast path.
+  - Chunked GPU computation includes gradient-parity verification against
+    unchunked/reference calculations.
+  - GPU failures can disable a fast path and trigger CPU fallback.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   4/5
+  Usefulness:     5/5
+
+Why
+  Numerical gradient checking is a strong way to catch backpropagation errors.
+  GPU parity guards help catch implementation errors before relying on
+  accelerated kernels. These are correctness tests, not just timing tests.
+
+Limitations
+  - The gradient checker samples parameter locations; it does not exhaustively
+    prove every gradient element is correct for every possible model/input.
+  - A self-test on one shape or sample does not guarantee every hardware and
+    workload combination is error-free.
+
+22. LEGACY FEEDFORWARD NEURAL-NETWORK TOOLKIT
+---------------------------------------------
+What it has
+  - Individual-neuron calculation.
+  - ReLU, sigmoid, and tanh activation functions.
+  - Layer and network forward calculation.
+  - Mean squared error (MSE) and mean absolute error (MAE).
+  - MSE/MAE derivatives.
+  - Backpropagation calculation.
+  - Single-example network training.
+  - Dataset training over epochs.
+  - Direct gradient-based weight updates (SGD-style).
+
+Assessment
+  Implementation: 4/5
+  Optimization:   3/5
+  Usefulness:     2/5 for the current GEF chatbot; 4/5 for learning/testing.
+
+Why
+  These blocks provide useful basic neural-network operations and an educational
+  feedforward training path. They are not the main GRU language-model training
+  engine and should not be confused with GEF's sequence-model architecture.
+
+23. DEVELOPER DIAGNOSTICS, LOGGING, AND INSPECTION
+--------------------------------------------------
+What it has
+  - Sequence-model information reporter.
+  - Embedding extraction and vocabulary inspection utilities.
+  - Dataset preparation/cache statistics.
+  - Training metrics, history, learning-rate history, optimizer update count,
+    and timing results.
+  - GPU status, device details, memory plan, and self-test blocks.
+  - Gradient-check result reporting.
+  - Debug generation logs including token IDs, raw first-token top-five
+    predictions, and recurrent-state details when debug logging is enabled.
+  - Optional private Discord Worker logging for selected epoch, diagnostic,
+    and release events.
+  - Runtime settings inspection and cache-clearing controls.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   3/5
+  Usefulness:     4/5
+
+Security and privacy warning
+  - Discord logging is a development/integration feature, not a requirement for
+    model training.
+  - The Worker URL and token must be treated as secrets where appropriate.
+  - Never commit a real private logging token to a public repository or publish
+    a project containing it.
+
+24. SERIALIZATION, MODEL GROWTH, AND COMPATIBILITY
+-------------------------------------------------
+What it has
+  - Models, vocabularies, embeddings, training results, and optimizer state are
+    represented in serializable data structures for TurboWarp block workflows.
+  - A trained model can be extracted from the full training result.
+  - Vocabulary extension appends new tokens while preserving prior token IDs.
+  - Model update checks vocabulary and embedding consistency.
+  - Hidden-size growth can enlarge the GRU while preserving the old units'
+    parameter relationships and initializes new units.
+  - Compatible Adam state has growth/extension logic for added parameters.
+  - Model validation checks structural and dimensional consistency before
+    sensitive operations.
+
+Assessment
+  Implementation: 4/5
+  Optimization:   3/5
+  Usefulness:     5/5
+
+Why
+  These utilities make iterative development possible without rebuilding a
+  model from scratch every time vocabulary or capacity is extended. They also
+  protect the essential relationship between token IDs and learned weight
+  rows.
+
+Limitations
+  - Increasing model size does not itself improve responses.
+  - A model/vocabulary mismatch is a serious compatibility error and should
+    not be bypassed.
+  - Architecture changes can require optimizer-state resizing or resetting.
+  - Large serialized JSON models can be expensive to copy, parse, and move
+    through TurboWarp variables.
+
+25. TURBOWARP BLOCK/API SURFACE
+-------------------------------
+The source exposes Scratch/TurboWarp blocks for the following groups:
+
+Basic neural-network blocks
+  calculateNeuron, relu, sigmoid, tanh, calculateLayer, calculateNetwork,
+  calculateMSE, calculateMAE, calculateMSEDerivative, calculateMAEDerivative,
+  calculateBackpropagation, trainNetwork, trainDataset.
+
+Text and vocabulary blocks
+  tokenizeText, createVocabulary, addToVocabulary, encodeText, decodeTokens,
+  vocabularySize.
+
+Embedding blocks
+  createEmbeddings, extendEmbeddings, lookupEmbeddings, averageEmbeddings,
+  updateEmbeddings.
+
+Sequence-model and training blocks
+  createSequenceModel, updateSequenceModel, growSequenceModel,
+  setTrainingBatchSize, trainingBatchSize, setEarlyStopping,
+  trainSequenceModel, trainSequenceModelValidated, extractTrainedModel,
+  setSequenceModelName, sequenceModelName.
+
+Inference blocks
+  runSequence, predictNextToken, generateResponse,
+  generateResponseSampled.
+
+Evaluation and diagnostics blocks
+  getModelEmbeddings, sequenceModelInfo, splitDataset,
+  evaluateSequenceModel, gradientCheck, generalizationReport.
+
+Development/integration blocks
+  configureDiscord, logDiscord, logDiscordDiagnostic, logDiscordRelease.
+
+GPU and performance blocks
+  gpuStatus, gpuDetails, gpuSelfTest, gpuMemoryPlan, gpuBatchAdvice,
+  performanceBenchmark, enginePerformanceInfo, clearEngineCaches.
+
+26. FEATURES THAT ARE NOT PRESENT OR NOT FULLY IMPLEMENTED
+----------------------------------------------------------
+The following should NOT be assumed to exist just because the engine has
+related training infrastructure:
+
+  - A complete Engine 11 Generation Quality Evaluation System.
+    Engine 10.2 can generate and log responses and evaluate next-token metrics,
+    but it does not yet provide the planned comprehensive automated prompt
+    suite and generated-answer quality analysis.
+
+  - Automatic semantic data cleaning.
+    There is no complete fuzzy-duplicate, paraphrase-detection, fact-checking,
+    harmful-content, or answer-quality cleaning pipeline.
+
+  - Concept-based curriculum training.
+    There is no implemented staged concept curriculum or prerequisites system
+    in this source.
+
+  - Adaptive weakness-based sampling.
+    There is no complete sampler that uses category-level generated-response
+    evaluation to continually rebalance the dataset.
+
+  - Comprehensive gradient anomaly monitoring.
+    Some non-finite checks and gradient-norm safeguards exist, but there is no
+    full anomaly history and parameter-group diagnostic dashboard.
+
+  - Full end-to-end deterministic reproducibility across all devices.
+    Seeds exist for selected initialization, splitting, shuffling, sampling,
+    and generation paths, but browser scheduling, GPU arithmetic, and other
+    runtime factors mean universal bit-for-bit reproducibility should not be
+    promised.
+
+  - Transformer attention, retrieval-augmented generation, external knowledge
+    retrieval, or an automatic fact-checking system.
+
+  - A built-in system that automatically turns arbitrary user conversations
+    into verified training examples.
+
+  - A mechanism that guarantees semantic comprehension or logical reasoning.
+    The model learns statistical patterns from the supplied training examples.
+
+27. OVERALL ENGINEERING ASSESSMENT
+----------------------------------
+Training and optimization infrastructure: STRONG
+  Engine 10.2 contains a real GRU/BPTT training implementation, two optimizer
+  paths, learning-rate scheduling, mini-batch gradient accumulation, checkpoint
+  handling, validation metrics, and default validation-driven early stopping.
+
+Performance engineering: STRONG
+  It contains multiple levels of CPU, WebAssembly, and optional GPU
+  optimization. GPU chunking, padding-aware planning, fused kernels, pipelining,
+  precomputation, caching, and automatic fallbacks are substantial engineering
+  features. Their real-world speed benefit must still be measured per device.
+
+Correctness and diagnostics: GOOD
+  Input validation, gradient checking, GPU parity checks, finite-value guards,
+  performance comparisons, and runtime diagnostics provide useful protection.
+  They do not constitute a proof of correctness for every model configuration.
+
+Generation capability: FUNCTIONAL, BUT NOT YET WELL EVALUATED
+  The engine can generate greedy or sampled token sequences, enforce EOS and
+  repetition safeguards, and expose raw first-token predictions. Engine 10.2
+  still lacks the planned comprehensive evaluation of complete generated
+  responses.
+
+Data quality: NOT GUARANTEED BY THE ENGINE
+  It validates dataset structure and can split/evaluate datasets. It does not
+  automatically establish factual correctness, response quality, semantic
+  uniqueness, or balanced coverage.
+
+Model intelligence: CANNOT BE GRADED FROM CODE ALONE
+  A sophisticated engine can train an inadequate model if its data, vocabulary,
+  architecture capacity, or training procedure is inadequate. The engine's
+  engineering quality and GEF's actual language ability are separate things.
+  Use held-out metrics and, once completed, generated-response evaluation to
+  measure model behaviour.
+
+BOTTOM LINE
+-----------
+GEF Engine 10.2 is a technically substantial browser-based GRU language-model
+engine. Its strongest features are the end-to-end GRU training pipeline,
+validation-driven checkpointing/early stopping, GPU and CPU performance
+engineering, and diagnostics. Its key limitation is not an absence of
+gradient descent or basic training machinery: it is that the model's actual
+generated responses still need rigorous evaluation, and its learned behaviour
+depends on the quality and coverage of the training data.
+
+This file documents existing Engine 10.2 features only. It does not authorize
+or describe additional Engine 11 implementation work.
+
+SOURCE REFERENCES
+-----------------
+Main engine file:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js
+
+Engine 10.2 early-stopping defaults and WebGPU settings:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L3232-L3310
+
+Public TurboWarp block definitions:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L3322-L3945
+
+Tokenizer and vocabulary implementation:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L4723-L4860
+
+Dataset preparation, target masks, and cache:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L6430-L6785
+
+Adam and optimizer update implementation:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L6900-L7240
+
+Training, early stopping, and result reporting:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L8750-L9460
+
+Validation metrics and generalization:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L9458-L9680
+
+Gradient checking:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L9680-L9777
+
+Generation and sampling:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L9878-L10230
+
+Runtime blocks, GPU diagnostics, and performance tools:
+https://github.com/GeforceWebsite/AiNeuralExtension/blob/engine-10-2-early-stopping/MyAI.js#L10485-L11158
